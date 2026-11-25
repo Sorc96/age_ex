@@ -16,23 +16,7 @@ def deps do
 end
 ```
 
-On a laptop, `mix deps.get` uses your SSH key. A CI job has no SSH key for
-GitLab, so let git use the job token for this one job. Put this in the job, or
-in the top-level `variables:` of the project's `.gitlab-ci.yml`:
-
-```yaml
-variables:
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.vmin.cz/.insteadOf"
-  GIT_CONFIG_VALUE_0: "git@gitlab.vmin.cz:"
-```
-
-Do not use `git config --global` for this. The runner uses the shell
-executor, so a global setting stays for every later job.
-
-The job token can read `vm/age_ex` only if the project allows it. In
-`vm/age_ex`, go to Settings > CI/CD > Job token permissions, and add the
-`vm` group.
+Make sure to enable the application's deploy key in this repository.
 
 ## Usage
 
