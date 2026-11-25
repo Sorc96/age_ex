@@ -1,0 +1,10 @@
+default:
+  tags:
+    - drifter
+
+test:
+  script:
+    - mix format --check-formatted
+    - mix compile --warnings-as-errors
+    # The age CLI interop tests run only when age and age-keygen are on the PATH.
+    - mix test --warnings-as-errors
