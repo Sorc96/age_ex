@@ -186,9 +186,7 @@ defmodule AgeEx.Sops do
 
   # SOPS starts the hash with these bytes when the MAC covers only the
   # encrypted values, so that the two MAC modes never give the same MAC.
-  @mac_only_encrypted_init Base.decode16!(
-                             "8A3FD2AD54CE66527B1034F3D147BE0B0B975B3BF44F72C6FDADEC8176F27D69"
-                           )
+  @mac_only_prefix <<0x8A3FD2AD54CE66527B1034F3D147BE0B0B975B3BF44F72C6FDADEC8176F27D69::256>>
 
   defp decrypt_tree(tree, metadata, identities) do
     with {:ok, key} <- data_key(metadata.data_keys, identities) do
@@ -196,7 +194,7 @@ defmodule AgeEx.Sops do
 
       hash =
         if metadata.mac_only_encrypted,
-          do: :crypto.hash_update(hash, @mac_only_encrypted_init),
+          do: :crypto.hash_update(hash, @mac_only_prefix),
           else: hash
 
       try do
