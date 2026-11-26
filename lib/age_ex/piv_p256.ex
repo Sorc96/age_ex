@@ -16,8 +16,7 @@ defmodule AgeEx.PIVP256 do
 
     case ecdh(ephemeral, public) do
       {:ok, shared} ->
-        key = Crypto.hkdf(shared, share <> public, @label)
-        body = Crypto.seal(key, <<0::96>>, file_key)
+        body = Crypto.seal_file_key(shared, share <> public, @label, file_key)
         tag = binary_part(:crypto.hash(:sha256, public), 0, 4)
 
         {:ok,

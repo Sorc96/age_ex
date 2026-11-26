@@ -16,8 +16,7 @@ defmodule AgeEx.X25519 do
 
     case Crypto.x25519(ephemeral, public) do
       {:ok, shared} ->
-        key = Crypto.hkdf(shared, share <> public, @label)
-        body = Crypto.seal(key, <<0::96>>, file_key)
+        body = Crypto.seal_file_key(shared, share <> public, @label, file_key)
         {:ok, %{type: "X25519", args: [Header.encode_b64(share)], body: body}}
 
       :error ->
@@ -31,26 +30,19 @@ defmodule AgeEx.X25519 do
   def unwrap(stanzas, secret) do
     public = public_key(secret)
 
-    Enum.reduce_while(stanzas, :no_match, fn
-      %{type: "X25519"} = stanza, :no_match ->
-        case unwrap_one(stanza, secret, public) do
-          :no_match -> {:cont, :no_match}
-          result -> {:halt, result}
-        end
-
-      _other, :no_match ->
-        {:cont, :no_match}
+    Enum.find_value(stanzas, :no_match, fn
+      %{type: "X25519"} = stanza -> unwrap_one(stanza, secret, public)
+      _other -> nil
     end)
   end
 
+  # Gives nil when the stanza is not for this key.
   defp unwrap_one(%{args: [share], body: <<_::binary-32>> = body}, secret, public) do
     with {:ok, <<_::binary-32>> = share} <- Header.decode_b64(share),
          {:ok, shared} <- Crypto.x25519(secret, share) do
-      key = Crypto.hkdf(shared, share <> public, @label)
-
-      case Crypto.open(key, <<0::96>>, body) do
+      case Crypto.open_file_key(shared, share <> public, @label, body) do
         {:ok, file_key} -> {:ok, file_key}
-        :error -> :no_match
+        :error -> nil
       end
     else
       _ -> {:error, :header_failure}

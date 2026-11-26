@@ -50,19 +50,13 @@ defmodule AgeEx.MLKEM768X25519 do
       ours ->
         with :ok <- check_support() do
           keys = expand(seed)
-
-          Enum.reduce_while(ours, :no_match, fn stanza, :no_match ->
-            case unwrap_one(stanza, keys) do
-              :no_match -> {:cont, :no_match}
-              result -> {:halt, result}
-            end
-          end)
+          Enum.find_value(ours, :no_match, &unwrap_one(&1, keys))
         end
     end
   end
 
-  # The body must be 32 bytes before it is decrypted, against partitioning
-  # oracle attacks.
+  # Gives nil when the stanza is not for this key. The body must be 32 bytes
+  # before it is decrypted, against partitioning oracle attacks.
   defp unwrap_one(%{args: [enc], body: <<_::binary-32>> = body}, keys) do
     {_ek, dk, secret, public} = keys
 
@@ -73,7 +67,7 @@ defmodule AgeEx.MLKEM768X25519 do
 
       case Crypto.open(key, nonce, body) do
         {:ok, file_key} -> {:ok, file_key}
-        :error -> :no_match
+        :error -> nil
       end
     else
       _ -> {:error, :header_failure}

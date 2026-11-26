@@ -46,6 +46,20 @@ defmodule AgeEx.Crypto do
 
   def open(_key, _nonce, _sealed), do: :error
 
+  @doc """
+  Wraps the file key as the X25519 and piv-p256 types do: HKDF-SHA256 of the
+  shared secret gives the key, and ChaCha20-Poly1305 seals with a zero nonce.
+  The salt is the ephemeral share, then the recipient.
+  """
+  @spec seal_file_key(binary(), binary(), String.t(), binary()) :: binary()
+  def seal_file_key(shared, salt, label, file_key),
+    do: seal(hkdf(shared, salt, label), <<0::96>>, file_key)
+
+  @doc "Opens the result of `seal_file_key/4`."
+  @spec open_file_key(binary(), binary(), String.t(), binary()) :: {:ok, binary()} | :error
+  def open_file_key(shared, salt, label, body),
+    do: open(hkdf(shared, salt, label), <<0::96>>, body)
+
   @doc "The X25519 public key of a 32-byte secret."
   @spec x25519_public(binary()) :: binary()
   def x25519_public(secret) do
