@@ -410,6 +410,182 @@ defmodule AgeEx.SopsTest do
     end
   end
 
+  describe "INI files" do
+    @ini_comments %{
+      "DEFAULT" => %{},
+      "server" => %{"host" => "example.com", "port" => "4000", "token" => "t0ken", "key" => "k3y"},
+      "public" => %{"url" => "https://example.com"}
+    }
+
+    defp decrypt_ini(file), do: AgeEx.Sops.decrypt_ini(file, identity("key1.txt"))
+
+    defp ini_value(file, key) do
+      [value] = Regex.run(~r/^#{key} *= (.*)$/m, file, capture: :all_but_first)
+      value
+    end
+
+    test "decrypts the values" do
+      assert decrypt_ini(fixture("secrets.sops.ini")) ==
+               {:ok,
+                %{
+                  "DEFAULT" => %{"name" => "demo"},
+                  "db" => %{
+                    "password" => "s3cret",
+                    "port" => "5432",
+                    "url" => "postgres://host/db;sslmode=require",
+                    "padded" => "  spaced  ",
+                    "empty" => "",
+                    "multi" => "line 1\nline 2",
+                    "public_unencrypted" => "4000"
+                  },
+                  "unicode" => %{"text" => "žluťoučký kůň"}
+                }}
+    end
+
+    # The comment above "host" applies to "port", and the comment above the
+    # [public] header applies to "url".
+    test "unencrypted_comment_regex with mac_only_encrypted" do
+      file = fixture("unencrypted_comment.sops.ini")
+      assert ini_value(file, "host") =~ "ENC["
+      assert ini_value(file, "port") == "4000"
+      assert ini_value(file, "url") == "https://example.com"
+      assert decrypt_ini(file) == {:ok, @ini_comments}
+    end
+
+    test "encrypted_comment_regex" do
+      file = fixture("encrypted_comment.sops.ini")
+      assert ini_value(file, "token") == "t0ken"
+      assert ini_value(file, "key") =~ "ENC["
+      assert decrypt_ini(file) == {:ok, @ini_comments}
+    end
+
+    test "a file in another format is refused" do
+      for name <- ["tree.sops.json", "secrets.sops.env"] do
+        assert decrypt_ini(fixture(name)) == {:error, :invalid_document}
+      end
+    end
+
+    test "a value moved to another section does not decrypt" do
+      file = fixture("secrets.sops.ini")
+      password = ini_value(file, "password")
+      text = ini_value(file, "text")
+
+      file =
+        file
+        |> String.replace(password, "SWAP")
+        |> String.replace(text, password)
+        |> String.replace("SWAP", text)
+
+      assert decrypt_ini(file) == {:error, :decrypt_failure}
+    end
+
+    test "a changed unencrypted value fails the MAC check" do
+      file = String.replace(fixture("secrets.sops.ini"), "= 4000", "= 4001")
+      assert decrypt_ini(file) == {:error, :mac_mismatch}
+    end
+
+    test "a comment that no longer matches makes a clear value invalid" do
+      file =
+        String.replace(fixture("unencrypted_comment.sops.ini"), "; sops:public\n", "",
+          global: false
+        )
+
+      assert decrypt_ini(file) == {:error, :invalid_document}
+    end
+
+    test "duplicate and missing sections and keys are refused" do
+      file = fixture("secrets.sops.ini")
+
+      for {from, to} <- [
+            {"[sops]", "[db]\n[sops]"},
+            {"[unicode]", "[sops]"},
+            {"[sops]", "[other]"},
+            {"text =", "text = x\ntext ="},
+            {"[db]", "[db"}
+          ] do
+        assert decrypt_ini(String.replace(file, from, to)) == {:error, :invalid_document},
+               "with #{inspect(to)}"
+      end
+    end
+  end
+
+  describe "INI parser" do
+    alias AgeEx.Sops.Ini
+
+    # The values match what sops 3.13.0 (go-ini 1.67.2) reads from this text.
+    test "reads values as go-ini does" do
+      text = """
+      top = before any section ; inline
+         indented = yes
+      [ spaced ]  ; header comment
+      colon: value
+      inline = a # b ; c
+      hashnospace = a#b
+      dq = "  quoted  "
+      sq = 'single'
+      notsurrounded = "a"b"
+      cont = one \\
+         two\\
+      three
+      contstop = x \\
+
+      after = y
+      bt = `has ; semicolon`
+      btmulti = `line 1
+      line 2` ; after
+      tq = \"""triple "quoted" value\"""
+      tqmulti = \"""first
+        second
+      \"""   # trailing
+      "quoted key" = qk
+      `bt=key` = bk
+      \"""tri`key\""" = tk
+      empty =
+        spaces =
+      ; one
+      ; two
+      [s]
+      - = auto1
+      - = auto2
+      """
+
+      assert Ini.parse("﻿" <> text) ==
+               {:ok,
+                [
+                  {"DEFAULT", "",
+                   [{"top", "before any section", "; inline"}, {"indented", "yes", ""}]},
+                  {" spaced ", "; header comment",
+                   [
+                     {"colon", "value", ""},
+                     {"inline", "a", "# b ; c"},
+                     {"hashnospace", "a", "#b"},
+                     {"dq", "  quoted  ", ""},
+                     {"sq", "single", ""},
+                     {"notsurrounded", ~s("a"b"), ""},
+                     {"cont", "one twothree", ""},
+                     {"contstop", "x ", ""},
+                     {"after", "y", ""},
+                     {"bt", "has ; semicolon", ""},
+                     {"btmulti", "line 1\nline 2", "; after"},
+                     {"tq", ~s(triple "quoted" value), ""},
+                     {"tqmulti", "first\n  second\n", "# trailing"},
+                     {"quoted key", "qk", ""},
+                     {"bt=key", "bk", ""},
+                     {"tri`key", "tk", ""},
+                     {"empty", "", ""},
+                     {"spaces", "", ""}
+                   ]},
+                  {"s", "; one\n; two", [{"#1", "auto1", ""}, {"#2", "auto2", ""}]}
+                ]}
+    end
+
+    test "refuses text that go-ini refuses" do
+      for text <- ["[unclosed\n", "[]\n", "no delimiter\n", "= x\n", ~s("" = x\n), "k = `open\n"] do
+        assert Ini.parse(text) == :error, "with #{inspect(text)}"
+      end
+    end
+  end
+
   describe "ConfigProvider" do
     alias AgeEx.Sops.ConfigProvider
 

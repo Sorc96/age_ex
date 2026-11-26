@@ -1,13 +1,13 @@
 defmodule AgeEx.Sops do
   @moduledoc """
-  Decrypts SOPS files in the JSON, binary and dotenv formats with age
+  Decrypts SOPS files in the JSON, binary, dotenv and INI formats with age
   identities.
 
   A SOPS JSON file is a JSON document with the encrypted values and the `sops`
   metadata. The binary format is what `sops encrypt --input-type binary`
   writes: a JSON file with only one value, `data`. A dotenv file has one
-  `NAME=value` line for each value, and `sops_` lines for the metadata. The
-  steps:
+  `NAME=value` line for each value, and `sops_` lines for the metadata. An INI
+  file has its metadata in a `[sops]` section. The steps:
 
     1. Decrypt one of the `sops.age` entries to get the 32-byte data key.
     2. Walk the values in file order. Decrypt each encrypted value with
@@ -27,7 +27,7 @@ defmodule AgeEx.Sops do
   can change which values are encrypted. The MAC check still finds a changed
   value, but with `mac_only_encrypted` it does not find a new clear-text value.
 
-  Not supported: YAML and INI files, and key groups (Shamir). Other key types
+  Not supported: YAML files, and key groups (Shamir). Other key types
   in the file (PGP, KMS) are ignored.
   """
 
@@ -115,9 +115,72 @@ defmodule AgeEx.Sops do
       end
 
     {sops, tree} = Enum.split_with(items, &match?({"sops_" <> _, _}, &1))
-    entries = for {"sops_" <> name, value} <- sops, do: {tokenize(name), value}
 
-    with {:ok, metadata} <- metadata(unflatten(entries)), do: {:ok, tree, metadata}
+    with {:ok, metadata} <- flat_metadata(for {"sops_" <> name, value} <- sops, do: {name, value}),
+         do: {:ok, tree, metadata}
+  catch
+    {__MODULE__, reason} -> {:error, reason}
+  end
+
+  @doc """
+  Decrypts a SOPS INI file to a map of section names to maps of keys to
+  values.
+
+  The file must be UTF-8. The result has a `"DEFAULT"` section, which holds
+  the keys before the first section header, as in `sops decrypt`. The values
+  are strings, with the same exception as in `decrypt_dotenv/2`. Comments are
+  not in the result. A duplicate section or key is refused.
+
+  SOPS keeps the comment above a key after that key, so the comment rules
+  apply it to the next key. A comment above a section header applies to the
+  first key of that section.
+  """
+  @spec decrypt_ini(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
+          {:ok, %{String.t() => %{String.t() => term()}}} | {:error, error()}
+  def decrypt_ini(document, identities) when is_binary(document) do
+    with {:ok, tree, metadata} <- parse_ini(document) do
+      decrypt_tree(tree, metadata, identities)
+    end
+  end
+
+  def decrypt_ini(_document, _identities),
+    do: raise(ArgumentError, "the document must be a binary")
+
+  # The "sops" section holds the metadata, with flat key names as in dotenv
+  # but without the "sops_" prefix.
+  defp parse_ini(document) do
+    with true <- String.valid?(document),
+         {:ok, sections} <- AgeEx.Sops.Ini.parse(document),
+         {[{"sops", _comment, keys}], sections} <-
+           Enum.split_with(sections, &match?({"sops", _, _}, &1)),
+         {:ok, metadata} <- flat_metadata(for {name, value, _comment} <- keys, do: {name, value}) do
+      {:ok, Enum.map(sections, &ini_section/1), metadata}
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :invalid_document}
+    end
+  end
+
+  # The same order as the tree that SOPS makes: the section comment first,
+  # and the comment of each key after the key.
+  defp ini_section({name, comment, keys}) do
+    items =
+      for {key, value, key_comment} <- keys,
+          item <- [{key, value} | ini_comment(key_comment)],
+          do: item
+
+    {name, {:object, ini_comment(comment) ++ items}}
+  end
+
+  # SOPS removes the comment marks and spaces at the start, as Go's
+  # strings.TrimLeft(comment, "; ") or TrimLeft(comment, "# ") does. A comment
+  # from the parser always starts with ";" or "#".
+  defp ini_comment(""), do: []
+  defp ini_comment(";" <> _ = text), do: [{:comment, Regex.replace(~r/\A[; ]+/, text, "")}]
+  defp ini_comment("#" <> _ = text), do: [{:comment, Regex.replace(~r/\A[# ]+/, text, "")}]
+
+  defp flat_metadata(pairs) do
+    metadata(unflatten(for {name, value} <- pairs, do: {tokenize(name), value}))
   catch
     {__MODULE__, reason} -> {:error, reason}
   end

@@ -95,6 +95,55 @@ for f in secrets.sops.env unencrypted_comment.sops.env encrypted_comment.sops.en
   SOPS_AGE_KEY_FILE=key1.txt sops decrypt --input-type dotenv "$f" > /dev/null && echo "$f ok"
 done
 
+# SOPS INI files. The keys before the first header go to the DEFAULT section.
+cat > secrets.ini <<'INI'
+; The name of the app
+name = demo
+
+; Database
+[db]
+password = s3cret
+port: 5432
+url = `postgres://host/db;sslmode=require`
+padded = "  spaced  "
+empty =
+multi = """line 1
+line 2"""
+public_unencrypted = 4000
+
+[unicode]
+text = žluťoučký kůň
+INI
+sops --config /dev/null encrypt --age "$R1" secrets.ini > secrets.sops.ini
+rm secrets.ini
+
+# SOPS keeps the comment above a key after that key in its tree, so a comment
+# rule applies the comment to the next key. A comment above a section header
+# applies to the first key of the section.
+cat > comments.ini <<'INI'
+[server]
+; sops:public
+; A second line of the same comment.
+host = example.com
+port = 4000
+; sops:secret
+token = t0ken
+key = k3y
+
+; sops:public
+[public]
+url = https://example.com
+INI
+printf 'creation_rules:\n  - unencrypted_comment_regex: "sops:public"\n    mac_only_encrypted: true\n' > comments.sops.yaml
+sops --config comments.sops.yaml encrypt --age "$R1" comments.ini > unencrypted_comment.sops.ini
+printf 'creation_rules:\n  - encrypted_comment_regex: "sops:secret"\n' > comments.sops.yaml
+sops --config comments.sops.yaml encrypt --age "$R1" comments.ini > encrypted_comment.sops.ini
+rm comments.ini comments.sops.yaml
+
+for f in secrets.sops.ini unencrypted_comment.sops.ini encrypted_comment.sops.ini; do
+  SOPS_AGE_KEY_FILE=key1.txt sops decrypt --input-type ini "$f" > /dev/null && echo "$f ok"
+done
+
 SOPS_AGE_KEY_FILE=pq.txt sops decrypt --input-type json --output-type binary config.exs.pq.sops | sha256sum
 
 for f in tree.sops.json regex.sops.json; do
