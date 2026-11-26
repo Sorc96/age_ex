@@ -263,5 +263,45 @@ defmodule AgeEx.SopsTest do
       error = assert_raise RuntimeError, fn -> ConfigProvider.load([], state("missing.txt")) end
       assert error.message =~ ":enoent"
     end
+
+    # Sets a variable with a name that no other test uses, because the tests
+    # run at the same time.
+    defp env_state(value) do
+      var = "AGE_EX_TEST_KEY_#{System.unique_integer([:positive])}"
+      if value, do: System.put_env(var, value)
+      on_exit(fn -> System.delete_env(var) end)
+
+      state = ConfigProvider.init(path: Path.join(@dir, "config.exs.sops"), identity_env: var)
+      {var, state}
+    end
+
+    test "reads the key from an environment variable" do
+      {_var, state} = env_state(fixture("key2.txt"))
+      config = ConfigProvider.load([], state)
+      assert config[:demo] |> Enum.sort() == [port: 4001, secret: "s3cret"]
+    end
+
+    test "stops with an error when the environment variable is not set" do
+      {var, state} = env_state(nil)
+      error = assert_raise RuntimeError, fn -> ConfigProvider.load([], state) end
+      assert error.message =~ "{:identity_env, #{inspect(var)}, :not_set}"
+    end
+
+    test "stops with an error that does not show an invalid key" do
+      {_var, state} = env_state("AGE-SECRET-KEY-1NOTAKEY")
+      error = assert_raise RuntimeError, fn -> ConfigProvider.load([], state) end
+      assert error.message =~ ":invalid_identity"
+      refute error.message =~ "NOTAKEY"
+    end
+
+    test "needs exactly one of identity_file and identity_env" do
+      path = Path.join(@dir, "config.exs.sops")
+
+      assert_raise ArgumentError, ~r/give one of/, fn -> ConfigProvider.init(path: path) end
+
+      assert_raise ArgumentError, ~r/give one of/, fn ->
+        ConfigProvider.init(path: path, identity_file: "key.txt", identity_env: "KEY")
+      end
+    end
   end
 end

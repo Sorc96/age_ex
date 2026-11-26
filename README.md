@@ -71,6 +71,10 @@ releases: [
 ]
 ```
 
+To read the key from an environment variable, for example in a container,
+use `identity_env: "SOPS_AGE_KEY"` instead of `identity_file`. The variable
+holds the text of an age key file.
+
 ## Tests
 
 ```sh

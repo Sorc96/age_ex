@@ -16,10 +16,15 @@ defmodule AgeEx.Sops.ConfigProvider do
 
   ## Options
 
-    * `:path` - the encrypted config file. Required.
-    * `:identity_file` - an age key file, as `age-keygen` writes it. Required.
+    * `:path` - the encrypted config file. Required. It accepts a path or
+      `{:system, "VAR", "/suffix"}`.
+    * `:identity_file` - an age key file, as `age-keygen` writes it. It accepts
+      a path or `{:system, "VAR", "/suffix"}`.
+    * `:identity_env` - the name of an environment variable that holds the
+      text of an age key file, for example `"SOPS_AGE_KEY"`. The variable stays
+      set after the boot, and OS processes that the app starts get it too.
 
-  Both accept a path or `{:system, "VAR", "/suffix"}`. Other options go to
+  Give one of `:identity_file` and `:identity_env`. Other options go to
   `Config.Reader.eval!/3`, for example `:env` and `:target`.
 
   The boot stops with an error if the file does not decrypt. The error never
@@ -31,18 +36,33 @@ defmodule AgeEx.Sops.ConfigProvider do
   @impl true
   def init(opts) when is_list(opts) do
     {path, opts} = Keyword.pop!(opts, :path)
-    {identity_file, opts} = Keyword.pop!(opts, :identity_file)
+    {identity_file, opts} = Keyword.pop(opts, :identity_file)
+    {identity_env, opts} = Keyword.pop(opts, :identity_env)
     Config.Provider.validate_config_path!(path)
-    Config.Provider.validate_config_path!(identity_file)
-    %{path: path, identity_file: identity_file, reader_opts: opts}
+
+    identity =
+      case {identity_file, identity_env} do
+        {nil, var} when is_binary(var) and var != "" ->
+          {:env, var}
+
+        {file, nil} when file != nil ->
+          Config.Provider.validate_config_path!(file)
+          {:file, file}
+
+        _ ->
+          raise ArgumentError,
+                "give one of :identity_file and :identity_env, " <>
+                  "got: #{inspect(identity_file: identity_file, identity_env: identity_env)}"
+      end
+
+    %{path: path, identity: identity, reader_opts: opts}
   end
 
   @impl true
-  def load(config, %{path: path, identity_file: identity_file, reader_opts: reader_opts}) do
+  def load(config, %{path: path, identity: identity, reader_opts: reader_opts}) do
     path = Config.Provider.resolve_config_path!(path)
-    identity_file = Config.Provider.resolve_config_path!(identity_file)
 
-    with {:ok, identities} <- read_identities(identity_file),
+    with {:ok, identities} <- read_identities(identity),
          {:ok, document} <- read(path),
          {:ok, contents} <- AgeEx.Sops.decrypt(document, identities) do
       Config.Reader.merge(config, Config.Reader.eval!(path, contents, reader_opts))
@@ -52,10 +72,19 @@ defmodule AgeEx.Sops.ConfigProvider do
     end
   end
 
-  defp read_identities(identity_file) do
-    case File.read(identity_file) do
+  defp read_identities({:file, file}) do
+    file = Config.Provider.resolve_config_path!(file)
+
+    case File.read(file) do
       {:ok, text} -> AgeEx.parse_identities(text)
-      {:error, reason} -> {:error, {:identity_file, identity_file, reason}}
+      {:error, reason} -> {:error, {:identity_file, file, reason}}
+    end
+  end
+
+  defp read_identities({:env, var}) do
+    case System.get_env(var) do
+      text when text not in [nil, ""] -> AgeEx.parse_identities(text)
+      _ -> {:error, {:identity_env, var, :not_set}}
     end
   end
 
