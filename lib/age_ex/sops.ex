@@ -44,6 +44,8 @@ defmodule AgeEx.Sops do
     end
   end
 
+  def decrypt(_document, _identities), do: raise(ArgumentError, "the document must be a binary")
+
   @doc """
   Decrypts a SOPS JSON file to the terms that `JSON.decode/1` gives.
 
@@ -58,6 +60,9 @@ defmodule AgeEx.Sops do
       decrypt_tree(tree, metadata, identities)
     end
   end
+
+  def decrypt_json(_document, _identities),
+    do: raise(ArgumentError, "the document must be a binary")
 
   defp parse(document) do
     # Keeps the key order of objects, and numbers as their JSON text, because
@@ -143,19 +148,31 @@ defmodule AgeEx.Sops do
     end
   end
 
-  # The path holds the keys from the value up to the root.
-  defp encrypted?({:unencrypted_suffix, suffix}, path),
-    do: not Enum.any?(path, &String.ends_with?(&1, suffix))
+  # A value is encrypted or not by whether a key on its path matches the rule.
+  # The walk keeps this as a flag, so each key is checked at most once.
+  defp key_matches?({rule, suffix}, key) when rule in [:unencrypted_suffix, :encrypted_suffix],
+    do: String.ends_with?(key, suffix)
 
-  defp encrypted?({:encrypted_suffix, suffix}, path),
-    do: Enum.any?(path, &String.ends_with?(&1, suffix))
+  # Regex.match?/2 gives false when PCRE stops at its match limit. A pattern
+  # that needs that much work makes the document invalid.
+  defp key_matches?({rule, regex}, key) when rule in [:unencrypted_regex, :encrypted_regex] do
+    case :re.run(key, regex.re_pattern, [:report_errors, capture: :none]) do
+      :match -> true
+      :nomatch -> false
+      {:error, _reason} -> fail(:invalid_document)
+    end
+  end
 
-  defp encrypted?({:unencrypted_regex, regex}, path),
-    do: not Enum.any?(path, &Regex.match?(regex, &1))
+  defp key_matches?(_comment_rule, _key), do: false
 
-  defp encrypted?({:encrypted_regex, regex}, path), do: Enum.any?(path, &Regex.match?(regex, &1))
-  defp encrypted?(:all_encrypted, _path), do: true
-  defp encrypted?(:none_encrypted, _path), do: false
+  defp encrypted?({rule, _}, matched) when rule in [:unencrypted_suffix, :unencrypted_regex],
+    do: not matched
+
+  defp encrypted?({rule, _}, matched) when rule in [:encrypted_suffix, :encrypted_regex],
+    do: matched
+
+  defp encrypted?(:all_encrypted, _matched), do: true
+  defp encrypted?(:none_encrypted, _matched), do: false
 
   defp data_key(entries, identities) do
     Enum.reduce_while(entries, {:error, :no_match}, fn enc, no_match ->
@@ -183,7 +200,7 @@ defmodule AgeEx.Sops do
           else: hash
 
       try do
-        walk({:object, tree}, [], hash, Map.put(metadata, :key, key))
+        walk({:object, tree}, [], false, hash, Map.put(metadata, :key, key))
       catch
         {__MODULE__, reason} -> {:error, reason}
       else
@@ -193,10 +210,12 @@ defmodule AgeEx.Sops do
     end
   end
 
-  defp walk({:object, pairs}, path, hash, state) do
+  # `matched` tells whether a key on the path matches the rule.
+  defp walk({:object, pairs}, path, matched, hash, state) do
     {pairs, hash} =
       Enum.map_reduce(pairs, hash, fn {key, value}, hash ->
-        {value, hash} = walk(value, [key | path], hash, state)
+        matched = matched or key_matches?(state.rule, key)
+        {value, hash} = walk(value, [key | path], matched, hash, state)
         {{key, value}, hash}
       end)
 
@@ -205,14 +224,14 @@ defmodule AgeEx.Sops do
     {map, hash}
   end
 
-  defp walk(list, path, hash, state) when is_list(list),
-    do: Enum.map_reduce(list, hash, &walk(&1, path, &2, state))
+  defp walk(list, path, matched, hash, state) when is_list(list),
+    do: Enum.map_reduce(list, hash, &walk(&1, path, matched, &2, state))
 
   # SOPS does not encrypt null, and it is not part of the MAC.
-  defp walk(nil, _path, hash, _state), do: {nil, hash}
+  defp walk(nil, _path, _matched, hash, _state), do: {nil, hash}
 
-  defp walk(leaf, path, hash, state) do
-    if encrypted?(state.rule, path) do
+  defp walk(leaf, path, matched, hash, state) do
+    if encrypted?(state.rule, matched) do
       {value, mac_bytes} = decrypt_leaf(leaf, path, state.key)
       {value, :crypto.hash_update(hash, mac_bytes)}
     else
@@ -335,6 +354,8 @@ defmodule AgeEx.Sops do
 
   # SOPS stores an empty value as "" without encryption. Other values look like
   # "ENC[AES256_GCM,data:<base64>,iv:<base64>,tag:<base64>,type:<type>]".
+  # SOPS always writes a 32-byte IV. OpenSSL raises for some other sizes, and
+  # the exception would show the data key.
   defp parse_value(""), do: {:ok, {:empty, "str"}}
 
   defp parse_value("ENC[AES256_GCM," <> rest) do
@@ -343,7 +364,7 @@ defmodule AgeEx.Sops do
          ["data:" <> data, "iv:" <> iv, "tag:" <> tag, "type:" <> type] <-
            String.split(fields, ","),
          {:ok, ciphertext} <- Base.decode64(data),
-         {:ok, iv} when iv != "" <- Base.decode64(iv),
+         {:ok, <<_::binary-size(32)>> = iv} <- Base.decode64(iv),
          {:ok, <<_::binary-size(16)>> = tag} <- Base.decode64(tag) do
       {:ok, {{ciphertext, iv, tag}, type}}
     else
@@ -355,10 +376,14 @@ defmodule AgeEx.Sops do
 
   defp open(:empty, _key, _aad), do: {:ok, ""}
 
+  # An exception from OpenSSL holds the key in its arguments, so it must not
+  # get out of this function.
   defp open({ciphertext, iv, tag}, key, aad) do
     case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, aad, tag, false) do
       :error -> {:error, :decrypt_failure}
       plaintext -> {:ok, plaintext}
     end
+  rescue
+    _ in [ArgumentError, ErlangError] -> {:error, :invalid_document}
   end
 end

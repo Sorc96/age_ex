@@ -96,6 +96,18 @@ defmodule AgeExTest do
     end
   end
 
+  test "a ciphertext that is not a binary raises without the identity", %{identity: identity} do
+    {error, stacktrace} =
+      try do
+        AgeEx.decrypt(nil, identity)
+      rescue
+        error -> {error, __STACKTRACE__}
+      end
+
+    assert %ArgumentError{} = error
+    refute Exception.format(:error, error, stacktrace) =~ identity
+  end
+
   test "parse_identities/1 skips comments and empty lines", %{identity: identity} do
     text = "# created: today\n# public key: age1...\n#{identity}\n\n"
     assert AgeEx.parse_identities(text) == {:ok, [identity]}

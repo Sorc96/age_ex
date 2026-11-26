@@ -20,6 +20,12 @@ enc() { sops --config /dev/null encrypt --input-type binary --output-type json -
 enc config.exs config.exs.sops
 enc empty.txt empty.sops
 enc large.bin large.sops
+# Config files that fail. The errors must not show the secret.
+printf 'import Config\n\nconfig :demo, secret: "s3cret" ,,\n' > syntax_error.exs
+printf 'import Config\n\nconfig :demo, port: String.to_integer("s3cret")\n' > raise_error.exs
+enc syntax_error.exs syntax_error.exs.sops
+enc raise_error.exs raise_error.exs.sops
+rm syntax_error.exs raise_error.exs
 sops --config /dev/null encrypt --input-type binary --output-type json --age "$RPQ" config.exs > config.exs.pq.sops
 sha256sum large.bin | cut -d' ' -f1 > large.sha256
 rm large.bin

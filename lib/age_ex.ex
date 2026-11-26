@@ -78,7 +78,7 @@ defmodule AgeEx do
   Reads the identities from the text of a key file, as `age-keygen` writes it.
 
   Empty lines and lines that start with `#` are skipped. Every other line must
-  be an X25519 identity.
+  be an identity: X25519 (`age-keygen`) or post-quantum (`age-keygen -pq`).
   """
   @spec parse_identities(String.t()) :: {:ok, [identity()]} | {:error, :invalid_identity}
   def parse_identities(text) when is_binary(text) do
@@ -145,6 +145,10 @@ defmodule AgeEx do
     end
   end
 
+  # A FunctionClauseError would show the identities in its arguments.
+  def decrypt(_ciphertext, _identities),
+    do: raise(ArgumentError, "the ciphertext must be a binary")
+
   defp dearmor(ciphertext) do
     if Armor.armored?(ciphertext), do: Armor.decode(ciphertext), else: {:ok, ciphertext}
   end
@@ -156,14 +160,17 @@ defmodule AgeEx do
     end
   end
 
-  # An scrypt stanza must be the only stanza in the header.
+  # An scrypt stanza must be the only stanza in the header. If no identity
+  # matches and one identity needs ML-KEM that OTP does not have, the result
+  # is :unsupported, so that the user sees the real cause.
   defp unwrap(stanzas, keys) do
     if length(stanzas) > 1 and Enum.any?(stanzas, &(&1.type == "scrypt")) do
       {:error, :header_failure}
     else
-      Enum.reduce_while(keys, {:error, :no_match}, fn {type, key}, no_match ->
+      Enum.reduce_while(keys, {:error, :no_match}, fn {type, key}, acc ->
         case type.unwrap(stanzas, key) do
-          :no_match -> {:cont, no_match}
+          :no_match -> {:cont, acc}
+          {:error, :unsupported} = error -> {:cont, error}
           result -> {:halt, result}
         end
       end)

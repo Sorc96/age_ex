@@ -2,7 +2,9 @@ defmodule AgeEx.Sops.ConfigProvider do
   @moduledoc """
   A release config provider for an Elixir config file that SOPS encrypts in the
   binary format. It works like `Config.Reader`, but it decrypts the file in
-  memory first. The plaintext never goes to disk.
+  memory first. The plaintext does not go to disk, unless the release sets
+  `reboot_system_after_config: true`. Then Elixir writes the config to a
+  temporary file.
 
       releases: [
         my_app: [
@@ -27,8 +29,15 @@ defmodule AgeEx.Sops.ConfigProvider do
   Give one of `:identity_file` and `:identity_env`. Other options go to
   `Config.Reader.eval!/3`, for example `:env` and `:target`.
 
-  The boot stops with an error if the file does not decrypt. The error never
-  contains the plaintext or the key.
+  The boot stops with an error if the file does not decrypt, or if the config
+  code fails. The error never contains the plaintext or the key.
+
+  ## Security
+
+  age encryption keeps the config secret, but it does not show who wrote the
+  file. Anyone who knows a recipient (a public key) can make a valid file, and
+  this provider runs the file as Elixir code at boot. Thus protect the
+  encrypted file against writes as well as you protect the release itself.
   """
 
   @behaviour Config.Provider
@@ -65,11 +74,33 @@ defmodule AgeEx.Sops.ConfigProvider do
     with {:ok, identities} <- read_identities(identity),
          {:ok, document} <- read(path),
          {:ok, contents} <- AgeEx.Sops.decrypt(document, identities) do
-      Config.Reader.merge(config, Config.Reader.eval!(path, contents, reader_opts))
+      Config.Reader.merge(config, eval!(path, contents, reader_opts))
     else
       {:error, reason} ->
         raise "#{inspect(__MODULE__)} could not load #{path}: #{inspect(reason)}"
     end
+  end
+
+  # An error in the config code can show the plaintext: a syntax error shows
+  # the line, and a stacktrace shows the arguments. So only the path, the error
+  # type and the line go into the new error.
+  defp eval!(path, contents, opts) do
+    Config.Reader.eval!(path, contents, opts)
+  catch
+    kind, reason ->
+      {type, line} =
+        case Exception.normalize(kind, reason) do
+          %{__exception__: true, line: line} = error when is_integer(line) and line > 0 ->
+            {inspect(error.__struct__), ":#{line}"}
+
+          %{__exception__: true} = error ->
+            {inspect(error.__struct__), ""}
+
+          _ ->
+            {inspect(kind), ""}
+        end
+
+      raise "#{inspect(__MODULE__)} could not evaluate #{path}#{line}: #{type}"
   end
 
   defp read_identities({:file, file}) do

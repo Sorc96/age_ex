@@ -93,6 +93,22 @@ defmodule AgeEx.SopsTest do
       assert AgeEx.Sops.decrypt(~s({"data": "x", "sops": {}}), key) == {:error, :invalid_document}
     end
 
+    test "a document that is not a binary raises without the identity" do
+      key = identity("key1.txt")
+
+      for fun <- [&AgeEx.Sops.decrypt/2, &AgeEx.Sops.decrypt_json/2] do
+        {error, stacktrace} =
+          try do
+            fun.(nil, key)
+          rescue
+            error -> {error, __STACKTRACE__}
+          end
+
+        assert %ArgumentError{} = error
+        refute Exception.format(:error, error, stacktrace) =~ key
+      end
+    end
+
     test "key groups (Shamir)" do
       file = update_json(fixture("config.exs.sops"), &put_in(&1, ["sops", "key_groups"], []))
       assert AgeEx.Sops.decrypt(file, identity("key1.txt")) == {:error, :unsupported}
@@ -100,6 +116,18 @@ defmodule AgeEx.SopsTest do
   end
 
   describe "tampered files" do
+    # OpenSSL raises for an IV over 128 bytes, with the data key in the
+    # exception. The decrypt must return an error tuple.
+    test "an IV that is not 32 bytes is refused" do
+      doc = fixture("tree.sops.json")
+      [iv] = Regex.run(~r/iv:([^,]+)/, doc, capture: :all_but_first)
+
+      for size <- [12, 129] do
+        file = String.replace(doc, iv, Base.encode64(:binary.copy(<<1>>, size)), global: false)
+        assert AgeEx.Sops.decrypt_json(file, identity("key1.txt")) == {:error, :invalid_document}
+      end
+    end
+
     test "a changed ciphertext byte" do
       file =
         update_json(fixture("config.exs.sops"), fn doc ->
@@ -237,6 +265,18 @@ defmodule AgeEx.SopsTest do
       assert decrypt_json(file) == {:error, :invalid_document}
     end
 
+    # PCRE stops at its match limit after about 100 ms on the key
+    # "public_unencrypted". The decrypt must stop there too.
+    test "a regex that reaches the PCRE match limit is refused" do
+      file =
+        update_json(
+          fixture("regex.sops.json"),
+          &put_in(&1, ["sops", "encrypted_regex"], "^(?:[a-z_]|\\w|.)+\\d$")
+        )
+
+      assert decrypt_json(file) == {:error, :invalid_document}
+    end
+
     test "more than one encryption rule is refused" do
       file =
         update_json(fixture("tree.sops.json"), &put_in(&1, ["sops", "encrypted_suffix"], "_enc"))
@@ -278,6 +318,27 @@ defmodule AgeEx.SopsTest do
       error = assert_raise RuntimeError, fn -> ConfigProvider.load([], state("other.txt")) end
       assert error.message =~ ":no_match"
       refute error.message =~ "s3cret"
+    end
+
+    for {file, type} <- [
+          {"syntax_error.exs.sops", "SyntaxError"},
+          {"raise_error.exs.sops", "ArgumentError"}
+        ] do
+      test "an error in the config code does not show the secret: #{file}" do
+        path = Path.join(@dir, unquote(file))
+        state = ConfigProvider.init(path: path, identity_file: Path.join(@dir, "key1.txt"))
+
+        {error, stacktrace} =
+          try do
+            ConfigProvider.load([], state)
+          rescue
+            error -> {error, __STACKTRACE__}
+          end
+
+        assert error.message =~ "could not evaluate #{path}"
+        assert error.message =~ unquote(type)
+        refute Exception.format(:error, error, stacktrace) =~ "s3cret"
+      end
     end
 
     test "stops with an error when the identity file is missing" do

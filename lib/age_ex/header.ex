@@ -90,8 +90,13 @@ defmodule AgeEx.Header do
     if Enum.all?(args, &valid_arg?/1), do: {:ok, args}, else: :error
   end
 
-  defp valid_arg?(arg),
-    do: arg != "" and arg |> :binary.bin_to_list() |> Enum.all?(&(&1 in 0x21..0x7E))
+  # Reads the bytes in place. A list of the bytes uses much more memory.
+  defp valid_arg?(""), do: false
+  defp valid_arg?(arg), do: printable?(arg)
+
+  defp printable?(<<c, rest::binary>>) when c in 0x21..0x7E, do: printable?(rest)
+  defp printable?(<<>>), do: true
+  defp printable?(_arg), do: false
 
   defp body(data, acc) do
     case line(data) do

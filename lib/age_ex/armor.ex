@@ -16,15 +16,14 @@ defmodule AgeEx.Armor do
     IO.iodata_to_binary([@begin_line, "\n", lines(Base.encode64(ciphertext)), @end_line, "\n"])
   end
 
+  # Reads one line at a time and stops at the first bad line, so that bad
+  # input does not make a large list of lines.
   @spec decode(binary()) :: {:ok, binary()} | {:error, :armor_failure}
   def decode(data) do
-    lines = data |> skip_whitespace() |> :binary.split("\n", [:global]) |> Enum.map(&trim_cr/1)
-
-    with [@begin_line | rest] <- lines,
-         {body, [@end_line | after_end]} <- Enum.split_while(rest, &(&1 != @end_line)),
-         "" <- after_end |> Enum.join("\n") |> skip_whitespace(),
-         true <- valid_lines?(body),
-         encoded = Enum.join(body),
+    with {:ok, @begin_line, rest} <- next_line(skip_whitespace(data)),
+         {:ok, body, rest} <- body(rest, []),
+         "" <- skip_whitespace(rest),
+         encoded = IO.iodata_to_binary(body),
          {:ok, ciphertext} <- Base.decode64(encoded),
          ^encoded <- Base.encode64(ciphertext) do
       {:ok, ciphertext}
@@ -37,12 +36,33 @@ defmodule AgeEx.Armor do
   defp lines(""), do: []
   defp lines(last), do: [last, "\n"]
 
-  # Every line is full except the last one, which is 1 to 64 columns.
-  defp valid_lines?([]), do: true
+  # Every line is full except the last one, which is 1 to 64 columns. Then
+  # comes the END line.
+  defp body(data, acc) do
+    case next_line(data) do
+      {:ok, @end_line, rest} ->
+        {:ok, Enum.reverse(acc), rest}
 
-  defp valid_lines?(lines) do
-    {full, [last]} = Enum.split(lines, -1)
-    Enum.all?(full, &(byte_size(&1) == @columns)) and byte_size(last) in 1..@columns
+      {:ok, line, rest} when byte_size(line) == @columns ->
+        body(rest, [line | acc])
+
+      {:ok, line, rest} when line != "" and byte_size(line) < @columns ->
+        case next_line(rest) do
+          {:ok, @end_line, rest} -> {:ok, Enum.reverse([line | acc]), rest}
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  # A line ends with LF or CRLF. The last line can have no line end.
+  defp next_line(data) do
+    case :binary.split(data, "\n") do
+      [line, rest] -> {:ok, trim_cr(line), rest}
+      [line] -> {:ok, trim_cr(line), ""}
+    end
   end
 
   defp trim_cr(line) do

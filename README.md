@@ -87,6 +87,11 @@ To read the key from an environment variable, for example in a container,
 use `identity_env: "SOPS_AGE_KEY"` instead of `identity_file`. The variable
 holds the text of an age key file.
 
+age encryption keeps the config secret, but it does not show who wrote the
+file. Anyone who knows a recipient can make a valid file, and the provider runs
+it as Elixir code. Protect the encrypted file against writes as well as the
+release itself.
+
 ## Tests
 
 ```sh
