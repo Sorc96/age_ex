@@ -59,6 +59,12 @@ protection against quantum computers.
 - `AgeEx.Sops.decrypt_json/2` decrypts a JSON file to the terms that
   `JSON.decode/1` gives. SOPS keeps JSON numbers as floats, so a number with
   no fraction part comes back as an integer.
+- `AgeEx.Sops.decrypt_dotenv/2` decrypts a dotenv file to a map of names to
+  values. The values are strings. A file that SOPS converts from JSON or YAML
+  (`--output-type dotenv`) can also have numbers and booleans. These come back
+  as Elixir numbers and booleans, with the same number rule as
+  `decrypt_json/2`. `sops decrypt` gives them as text in a Go format, for
+  example `42.0` or `1E+21`.
 - `AgeEx.Sops.decrypt/2` decrypts a file that
   `sops encrypt --input-type binary` makes, and gives the original bytes.
 
@@ -69,9 +75,9 @@ protection against quantum computers.
 ```
 
 The `unencrypted_suffix`, `encrypted_suffix`, `unencrypted_regex`,
-`encrypted_regex` and `mac_only_encrypted` settings work. Not supported: YAML,
-dotenv and INI files, and key groups. Use the `sops` CLI to make and edit the
-files.
+`encrypted_regex`, `unencrypted_comment_regex`, `encrypted_comment_regex` and
+`mac_only_encrypted` settings work. Not supported: YAML and INI files, and key
+groups. Use the `sops` CLI to make and edit the files.
 
 `AgeEx.Sops.ConfigProvider` loads a binary-format file as Elixir config at
 release boot. The plaintext stays in memory:

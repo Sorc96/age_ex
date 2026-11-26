@@ -1,10 +1,13 @@
 defmodule AgeEx.Sops do
   @moduledoc """
-  Decrypts SOPS files in the JSON and binary formats with age identities.
+  Decrypts SOPS files in the JSON, binary and dotenv formats with age
+  identities.
 
   A SOPS JSON file is a JSON document with the encrypted values and the `sops`
   metadata. The binary format is what `sops encrypt --input-type binary`
-  writes: a JSON file with only one value, `data`. The steps:
+  writes: a JSON file with only one value, `data`. A dotenv file has one
+  `NAME=value` line for each value, and `sops_` lines for the metadata. The
+  steps:
 
     1. Decrypt one of the `sops.age` entries to get the 32-byte data key.
     2. Walk the values in file order. Decrypt each encrypted value with
@@ -14,12 +17,18 @@ defmodule AgeEx.Sops do
        compare it with the SHA-512 of the values from step 2.
 
   The `unencrypted_suffix`, `encrypted_suffix`, `unencrypted_regex`,
-  `encrypted_regex` and `mac_only_encrypted` settings work as in SOPS. SOPS
-  uses Go regular expressions. This module compiles them as PCRE, which gives
-  the same result for usual patterns.
+  `encrypted_regex`, `unencrypted_comment_regex`, `encrypted_comment_regex`
+  and `mac_only_encrypted` settings work as in SOPS. SOPS uses Go regular
+  expressions. This module compiles them as PCRE, which gives the same result
+  for usual patterns. A JSON file has no comments, so a comment rule applies
+  to all its values the same way.
 
-  Not supported: YAML, dotenv and INI files, and key groups (Shamir). Other key
-  types in the file (PGP, KMS) are ignored.
+  The MAC does not include comments. With a comment rule, a changed comment
+  can change which values are encrypted. The MAC check still finds a changed
+  value, but with `mac_only_encrypted` it does not find a new clear-text value.
+
+  Not supported: YAML and INI files, and key groups (Shamir). Other key types
+  in the file (PGP, KMS) are ignored.
   """
 
   @type error ::
@@ -34,7 +43,7 @@ defmodule AgeEx.Sops do
   @spec decrypt(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, binary()} | {:error, error()}
   def decrypt(document, identities) when is_binary(document) do
-    with {:ok, [{"data", data}] = tree, metadata} when is_binary(data) <- parse(document),
+    with {:ok, [{"data", data}] = tree, metadata} when is_binary(data) <- parse_json(document),
          {:ok, %{"data" => plaintext}} when is_binary(plaintext) <-
            decrypt_tree(tree, metadata, identities) do
       {:ok, plaintext}
@@ -56,7 +65,7 @@ defmodule AgeEx.Sops do
   @spec decrypt_json(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, map()} | {:error, error()}
   def decrypt_json(document, identities) when is_binary(document) do
-    with {:ok, tree, metadata} <- parse(document) do
+    with {:ok, tree, metadata} <- parse_json(document) do
       decrypt_tree(tree, metadata, identities)
     end
   end
@@ -64,7 +73,104 @@ defmodule AgeEx.Sops do
   def decrypt_json(_document, _identities),
     do: raise(ArgumentError, "the document must be a binary")
 
-  defp parse(document) do
+  @doc """
+  Decrypts a SOPS dotenv file to a map of names to values.
+
+  The file must be UTF-8. As in SOPS, `\\n` in a value is a newline, and quotes
+  are part of the value. Comments are not in the result. A value that SOPS
+  stored with a type other than a string, for example after
+  `sops encrypt --input-type json --output-type dotenv`, comes back with that
+  type, as in `decrypt_json/2`.
+  """
+  @spec decrypt_dotenv(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
+          {:ok, %{String.t() => term()}} | {:error, error()}
+  def decrypt_dotenv(document, identities) when is_binary(document) do
+    with {:ok, tree, metadata} <- parse_dotenv(document) do
+      decrypt_tree(tree, metadata, identities)
+    end
+  end
+
+  def decrypt_dotenv(_document, _identities),
+    do: raise(ArgumentError, "the document must be a binary")
+
+  # As in SOPS: each line that is not empty is a comment ("#" first), or a
+  # name and a value split at the first "=". The lines with names that start
+  # with "sops_" hold the metadata. PCRE raises for text that is not UTF-8, so
+  # such a file is refused before the rules run.
+  defp parse_dotenv(document) do
+    if not String.valid?(document), do: fail(:invalid_document)
+
+    items =
+      for line <- String.split(document, "\n"), line != "" do
+        case line do
+          "#" <> text ->
+            {:comment, text}
+
+          _ ->
+            case :binary.split(line, "=") do
+              [name, value] -> {name, String.replace(value, "\\n", "\n")}
+              [_line] -> fail(:invalid_document)
+            end
+        end
+      end
+
+    {sops, tree} = Enum.split_with(items, &match?({"sops_" <> _, _}, &1))
+    entries = for {"sops_" <> name, value} <- sops, do: {tokenize(name), value}
+
+    with {:ok, metadata} <- metadata(unflatten(entries)), do: {:ok, tree, metadata}
+  catch
+    {__MODULE__, reason} -> {:error, reason}
+  end
+
+  # A flat file keeps each metadata value under one name that holds the path,
+  # for example "age__list_0__map_enc" for the "enc" field of the first "age"
+  # entry. The path becomes a list of map keys (strings) and list indexes.
+  defp tokenize(name) do
+    [first | rest] = Regex.split(~r/__(?:map|list)_/, name, include_captures: true)
+    [first | path_tokens(rest)]
+  end
+
+  defp path_tokens([]), do: []
+  defp path_tokens(["__map_", key | rest]), do: [key | path_tokens(rest)]
+
+  defp path_tokens(["__list_", index | rest]) do
+    case Integer.parse(index) do
+      {index, ""} when index >= 0 -> [index | path_tokens(rest)]
+      _ -> fail(:invalid_document)
+    end
+  end
+
+  # Builds the nested metadata from {path, value} entries. As in SOPS, a
+  # duplicate path, a path that is both a value and a parent, and a list with
+  # a missing index are invalid.
+  defp unflatten([{[], value}]), do: value
+
+  defp unflatten(entries) do
+    groups =
+      Enum.group_by(
+        entries,
+        fn
+          {[token | _rest], _value} -> token
+          {[], _value} -> fail(:invalid_document)
+        end,
+        fn {[_token | rest], value} -> {rest, value} end
+      )
+
+    tokens = Enum.sort(Map.keys(groups))
+
+    cond do
+      Enum.all?(tokens, &is_binary/1) ->
+        Map.new(groups, fn {key, entries} -> {key, unflatten(entries)} end)
+
+      tokens == Enum.to_list(0..(length(tokens) - 1)//1) ->
+        Enum.map(tokens, &unflatten(groups[&1]))
+
+      true ->
+        fail(:invalid_document)
+    end
+  end
+
+  defp parse_json(document) do
     # Keeps the key order of objects, and numbers as their JSON text, because
     # the MAC depends on both.
     decoders = [
@@ -93,20 +199,32 @@ defmodule AgeEx.Sops do
     if Map.has_key?(sops, "key_groups") do
       {:error, :unsupported}
     else
-      with {:ok, rule} <- rule(sops) do
+      with {:ok, rule} <- rule(sops),
+           {:ok, mac_only_encrypted} <- metadata_bool(sops["mac_only_encrypted"]) do
         {:ok,
          %{
            mac: mac,
            lastmodified: lastmodified,
            data_keys: for(%{"enc" => enc} when is_binary(enc) <- List.wrap(sops["age"]), do: enc),
            rule: rule,
-           mac_only_encrypted: sops["mac_only_encrypted"] == true
+           mac_only_encrypted: mac_only_encrypted
          }}
       end
     end
   end
 
   defp metadata(_sops), do: {:error, :invalid_document}
+
+  # The values that Go's strconv.ParseBool accepts.
+  @go_true ~w(1 t T TRUE true True)
+  @go_false ~w(0 f F FALSE false False)
+
+  # SOPS reads the metadata with weak types. Thus a flat file, such as dotenv,
+  # can give a bool as text.
+  defp metadata_bool(value) when value in [nil, false, ""], do: {:ok, false}
+  defp metadata_bool(value) when value in [true | @go_true], do: {:ok, true}
+  defp metadata_bool(value) when value in @go_false, do: {:ok, false}
+  defp metadata_bool(_value), do: {:error, :invalid_document}
 
   @rules ~w(unencrypted_suffix encrypted_suffix unencrypted_regex encrypted_regex
             unencrypted_comment_regex encrypted_comment_regex)
@@ -129,12 +247,11 @@ defmodule AgeEx.Sops do
       [{"encrypted_regex", regex}] when is_binary(regex) ->
         compile_rule(:encrypted_regex, regex)
 
-      # JSON has no comments, so a comment rule applies to all values the same way.
       [{"unencrypted_comment_regex", regex}] when is_binary(regex) ->
-        {:ok, :all_encrypted}
+        compile_rule(:unencrypted_comment_regex, regex)
 
       [{"encrypted_comment_regex", regex}] when is_binary(regex) ->
-        {:ok, :none_encrypted}
+        compile_rule(:encrypted_comment_regex, regex)
 
       _ ->
         {:error, :invalid_document}
@@ -148,31 +265,42 @@ defmodule AgeEx.Sops do
     end
   end
 
-  # A value is encrypted or not by whether a key on its path matches the rule.
-  # The walk keeps this as a flag, so each key is checked at most once.
+  # A value is encrypted or not by whether the rule matches a key on its path,
+  # or a comment before it. The walk keeps this as a flag, so each key and
+  # each comment is checked at most once.
   defp key_matches?({rule, suffix}, key) when rule in [:unencrypted_suffix, :encrypted_suffix],
     do: String.ends_with?(key, suffix)
 
+  defp key_matches?({rule, regex}, key) when rule in [:unencrypted_regex, :encrypted_regex],
+    do: regex_matches?(regex, key)
+
+  defp key_matches?(_comment_rule, _key), do: false
+
+  # SOPS matches the comment text as the file stores it, so an encrypted
+  # comment is matched as its "ENC[...]" text.
+  defp comment_matches?({rule, regex}, text)
+       when rule in [:unencrypted_comment_regex, :encrypted_comment_regex],
+       do: regex_matches?(regex, text)
+
+  defp comment_matches?(_key_rule, _text), do: false
+
   # Regex.match?/2 gives false when PCRE stops at its match limit. A pattern
   # that needs that much work makes the document invalid.
-  defp key_matches?({rule, regex}, key) when rule in [:unencrypted_regex, :encrypted_regex] do
-    case :re.run(key, regex.re_pattern, [:report_errors, capture: :none]) do
+  defp regex_matches?(regex, text) do
+    case :re.run(text, regex.re_pattern, [:report_errors, capture: :none]) do
       :match -> true
       :nomatch -> false
       {:error, _reason} -> fail(:invalid_document)
     end
   end
 
-  defp key_matches?(_comment_rule, _key), do: false
+  defp encrypted?({rule, _}, matched)
+       when rule in [:unencrypted_suffix, :unencrypted_regex, :unencrypted_comment_regex],
+       do: not matched
 
-  defp encrypted?({rule, _}, matched) when rule in [:unencrypted_suffix, :unencrypted_regex],
-    do: not matched
-
-  defp encrypted?({rule, _}, matched) when rule in [:encrypted_suffix, :encrypted_regex],
-    do: matched
-
-  defp encrypted?(:all_encrypted, _matched), do: true
-  defp encrypted?(:none_encrypted, _matched), do: false
+  defp encrypted?({rule, _}, matched)
+       when rule in [:encrypted_suffix, :encrypted_regex, :encrypted_comment_regex],
+       do: matched
 
   defp data_key(entries, identities) do
     Enum.reduce_while(entries, {:error, :no_match}, fn enc, no_match ->
@@ -208,13 +336,20 @@ defmodule AgeEx.Sops do
     end
   end
 
-  # `matched` tells whether a key on the path matches the rule.
-  defp walk({:object, pairs}, path, matched, hash, state) do
-    {pairs, hash} =
-      Enum.map_reduce(pairs, hash, fn {key, value}, hash ->
-        matched = matched or key_matches?(state.rule, key)
-        {value, hash} = walk(value, [key | path], matched, hash, state)
-        {{key, value}, hash}
+  # `matched` tells whether the rule matches a key on the path, or a comment
+  # before the value or before one of its parents. As in SOPS, a comment
+  # applies to the comments and the one value after it. Comments are not part
+  # of the MAC, and they are not in the result.
+  defp walk({:object, items}, path, matched, hash, state) do
+    {pairs, {hash, _matched}} =
+      Enum.flat_map_reduce(items, {hash, matched}, fn
+        {:comment, text}, {hash, active} ->
+          {[], {hash, active or comment_matches?(state.rule, text)}}
+
+        {key, value}, {hash, active} ->
+          active = active or key_matches?(state.rule, key)
+          {value, hash} = walk(value, [key | path], active, hash, state)
+          {[{key, value}], {hash, matched}}
       end)
 
     map = Map.new(pairs)
@@ -283,12 +418,8 @@ defmodule AgeEx.Sops do
     end
   end
 
-  # The values that Go's strconv.ParseBool accepts.
-  defp typed(plaintext, "bool") when plaintext in ~w(1 t T TRUE true True),
-    do: {:ok, {true, "True"}}
-
-  defp typed(plaintext, "bool") when plaintext in ~w(0 f F FALSE false False),
-    do: {:ok, {false, "False"}}
+  defp typed(plaintext, "bool") when plaintext in @go_true, do: {:ok, {true, "True"}}
+  defp typed(plaintext, "bool") when plaintext in @go_false, do: {:ok, {false, "False"}}
 
   defp typed(_plaintext, _type), do: {:error, :invalid_document}
 

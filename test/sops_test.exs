@@ -285,6 +285,131 @@ defmodule AgeEx.SopsTest do
     end
   end
 
+  describe "dotenv files" do
+    @comments %{"HOST" => "example.com", "PORT" => "4000", "DEBUG" => "false", "TOKEN" => "t0ken"}
+
+    defp decrypt_dotenv(file), do: AgeEx.Sops.decrypt_dotenv(file, identity("key1.txt"))
+
+    defp dotenv_value(file, name) do
+      [value] = Regex.run(~r/^#{name}=(.*)$/m, file, capture: :all_but_first)
+      value
+    end
+
+    test "decrypts the values" do
+      assert decrypt_dotenv(fixture("secrets.sops.env")) ==
+               {:ok,
+                %{
+                  "DB_PASSWORD" => "s3cret",
+                  "EMPTY" => "",
+                  "MULTI" => "\"line 1\nline 2\"",
+                  "PORT_unencrypted" => "4000",
+                  "UNICODE" => "žluťoučký kůň"
+                }}
+    end
+
+    test "unencrypted_comment_regex with mac_only_encrypted" do
+      file = fixture("unencrypted_comment.sops.env")
+      assert file =~ "\nHOST=example.com\n"
+      assert decrypt_dotenv(file) == {:ok, @comments}
+    end
+
+    test "encrypted_comment_regex" do
+      file = fixture("encrypted_comment.sops.env")
+      assert file =~ "\nPORT=4000\n"
+      assert decrypt_dotenv(file) == {:ok, @comments}
+    end
+
+    test "a file in another format is refused" do
+      assert decrypt_dotenv(fixture("tree.sops.json")) == {:error, :invalid_document}
+
+      assert AgeEx.Sops.decrypt_json(fixture("secrets.sops.env"), identity("key1.txt")) ==
+               {:error, :invalid_document}
+    end
+
+    test "a value moved to another name does not decrypt" do
+      file = fixture("secrets.sops.env")
+      password = dotenv_value(file, "DB_PASSWORD")
+      unicode = dotenv_value(file, "UNICODE")
+
+      file =
+        file
+        |> String.replace(password, "SWAP")
+        |> String.replace(unicode, password)
+        |> String.replace("SWAP", unicode)
+
+      assert decrypt_dotenv(file) == {:error, :decrypt_failure}
+    end
+
+    test "a changed unencrypted value fails the MAC check" do
+      file =
+        String.replace(
+          fixture("secrets.sops.env"),
+          "PORT_unencrypted=4000",
+          "PORT_unencrypted=4001"
+        )
+
+      assert decrypt_dotenv(file) == {:error, :mac_mismatch}
+    end
+
+    test "the MAC does not cover comments" do
+      file = String.replace(fixture("secrets.sops.env"), ~r/^#.*$/m, "# changed", global: false)
+      assert {:ok, %{"DB_PASSWORD" => "s3cret"}} = decrypt_dotenv(file)
+    end
+
+    test "a comment that no longer matches makes a clear value invalid" do
+      file =
+        String.replace(fixture("unencrypted_comment.sops.env"), "# sops:public", "# other",
+          global: false
+        )
+
+      assert decrypt_dotenv(file) == {:error, :invalid_document}
+    end
+
+    test "an encrypted value after a new matching comment fails the MAC check" do
+      file =
+        String.replace(fixture("unencrypted_comment.sops.env"), "TOKEN=", "# sops:public\nTOKEN=")
+
+      assert decrypt_dotenv(file) == {:error, :mac_mismatch}
+
+      file = String.replace(fixture("encrypted_comment.sops.env"), "# sops:secret\n", "")
+      assert decrypt_dotenv(file) == {:error, :mac_mismatch}
+    end
+
+    # SOPS works the same way: with mac_only_encrypted, the MAC does not cover
+    # values that are not encrypted.
+    test "with mac_only_encrypted, a new clear value after a matching comment passes" do
+      file =
+        String.replace(
+          fixture("unencrypted_comment.sops.env"),
+          "DEBUG=false\n",
+          "DEBUG=false\n# sops:public\nEXTRA=1\n"
+        )
+
+      assert {:ok, %{"EXTRA" => "1"}} = decrypt_dotenv(file)
+    end
+
+    test "metadata as text" do
+      file = fixture("unencrypted_comment.sops.env")
+      lines = String.replace(file, "sops_mac_only_encrypted=true", "sops_mac_only_encrypted=1")
+      assert decrypt_dotenv(lines) == {:ok, @comments}
+
+      for {from, to} <- [
+            {"sops_mac_only_encrypted=true", "sops_mac_only_encrypted=maybe"},
+            # A list with no first item.
+            {"sops_age__list_0__", "sops_age__list_1__"},
+            {"sops_age__list_0__", "sops_age__list_x__"},
+            # A path that is both a value and a parent.
+            {"sops_lastmodified=", "sops_age=x\nsops_lastmodified="},
+            {"sops_lastmodified=", "sops_lastmodified=x\nsops_lastmodified="},
+            {"HOST=example.com", "HOST"},
+            {"HOST=example.com", "HOST=example.com\xFF"}
+          ] do
+        assert decrypt_dotenv(String.replace(file, from, to)) == {:error, :invalid_document},
+               "with #{inspect(to)}"
+      end
+    end
+  end
+
   describe "ConfigProvider" do
     alias AgeEx.Sops.ConfigProvider
 

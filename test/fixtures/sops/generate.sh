@@ -60,6 +60,41 @@ printf 'creation_rules:\n  - encrypted_regex: "^(db|password)$"\n    mac_only_en
 sops --config regex.sops.yaml encrypt --age "$R1" --filename-override tree.json tree.json > regex.sops.json
 rm regex.sops.yaml
 
+# SOPS dotenv files. "\n" in a value is a newline.
+cat > secrets.env <<'ENV'
+# Database
+DB_PASSWORD=s3cret
+EMPTY=
+MULTI="line 1\nline 2"
+PORT_unencrypted=4000
+UNICODE=žluťoučký kůň
+ENV
+sops --config /dev/null encrypt --age "$R1" secrets.env > secrets.sops.env
+rm secrets.env
+
+# The same file with each comment rule. A matching comment applies to the
+# comments and the one value after it.
+cat > comments.env <<'ENV'
+# sops:public
+HOST=example.com
+PORT=4000
+# sops:public
+# This comment is after a matching comment.
+DEBUG=false
+# sops:secret
+# This comment is after a matching comment.
+TOKEN=t0ken
+ENV
+printf 'creation_rules:\n  - unencrypted_comment_regex: "sops:public"\n    mac_only_encrypted: true\n' > comments.sops.yaml
+sops --config comments.sops.yaml encrypt --age "$R1" comments.env > unencrypted_comment.sops.env
+printf 'creation_rules:\n  - encrypted_comment_regex: "sops:secret"\n' > comments.sops.yaml
+sops --config comments.sops.yaml encrypt --age "$R1" comments.env > encrypted_comment.sops.env
+rm comments.env comments.sops.yaml
+
+for f in secrets.sops.env unencrypted_comment.sops.env encrypted_comment.sops.env; do
+  SOPS_AGE_KEY_FILE=key1.txt sops decrypt --input-type dotenv "$f" > /dev/null && echo "$f ok"
+done
+
 SOPS_AGE_KEY_FILE=pq.txt sops decrypt --input-type json --output-type binary config.exs.pq.sops | sha256sum
 
 for f in tree.sops.json regex.sops.json; do
