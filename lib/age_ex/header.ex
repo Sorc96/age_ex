@@ -4,6 +4,8 @@ defmodule AgeEx.Header do
   # MAC. The parser is strict: LF line ends, canonical unpadded base64, body
   # lines of 64 columns that end with one shorter line.
 
+  alias AgeEx.Crypto
+
   @version_line "age-encryption.org/v1"
   @columns 64
   # " " + 43 base64 characters (32 bytes) + "\n"
@@ -53,7 +55,7 @@ defmodule AgeEx.Header do
   end
 
   defp mac(file_key, unsigned) do
-    :crypto.mac(:hmac, :sha256, AgeEx.Crypto.hkdf(file_key, "", "header"), unsigned)
+    :crypto.mac(:hmac, :sha256, Crypto.hkdf(file_key, "", "header"), unsigned)
   end
 
   defp encode_stanza(%{type: type, args: args, body: body}) do
@@ -75,7 +77,7 @@ defmodule AgeEx.Header do
         end
 
       {:ok, "--- " <> mac, payload} ->
-        with {:ok, <<_::binary-size(32)>> = mac} <- decode_b64(mac) do
+        with {:ok, <<_::binary-32>> = mac} <- decode_b64(mac) do
           {:ok, Enum.reverse(acc), mac, payload}
         end
 

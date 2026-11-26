@@ -39,22 +39,20 @@ defmodule AgeEx.Bech32 do
     end
   end
 
-  defp printable?(string), do: string |> :binary.bin_to_list() |> Enum.all?(&(&1 in 33..126))
+  defp printable?(<<c, rest::binary>>) when c in 0x21..0x7E, do: printable?(rest)
+  defp printable?(<<>>), do: true
+  defp printable?(_string), do: false
 
-  defp to_values(data) do
-    data
-    |> :binary.bin_to_list()
-    |> Enum.reduce_while({:ok, []}, fn char, {:ok, acc} ->
-      case value(char) do
-        {:ok, v} -> {:cont, {:ok, [v | acc]}}
-        :error -> {:halt, :error}
-      end
-    end)
-    |> case do
-      {:ok, values} -> {:ok, Enum.reverse(values)}
+  defp to_values(data, acc \\ [])
+
+  defp to_values(<<char, rest::binary>>, acc) do
+    case value(char) do
+      {:ok, v} -> to_values(rest, [v | acc])
       :error -> :error
     end
   end
+
+  defp to_values(<<>>, acc), do: {:ok, Enum.reverse(acc)}
 
   defp to_5bit(data) do
     pad = rem(5 - rem(bit_size(data), 5), 5)
@@ -72,23 +70,22 @@ defmodule AgeEx.Bech32 do
 
   defp checksum(hrp, values) do
     pm = bxor(polymod(hrp_expand(hrp) ++ values ++ [0, 0, 0, 0, 0, 0]), 1)
-    for i <- 0..5, do: band(bsr(pm, 5 * (5 - i)), 31)
+    for i <- 0..5, do: pm >>> (5 * (5 - i)) &&& 31
   end
 
   defp hrp_expand(hrp) do
-    chars = :binary.bin_to_list(hrp)
-    Enum.map(chars, &bsr(&1, 5)) ++ [0] ++ Enum.map(chars, &band(&1, 31))
+    for(<<c <- hrp>>, do: c >>> 5) ++ [0] ++ for(<<c <- hrp>>, do: c &&& 31)
   end
 
   defp polymod(values) do
     Enum.reduce(values, 1, fn v, chk ->
-      top = bsr(chk, 25)
-      chk = bxor(bsl(band(chk, 0x1FFFFFF), 5), v)
+      top = chk >>> 25
+      chk = bxor((chk &&& 0x1FFFFFF) <<< 5, v)
 
       @generator
       |> Enum.with_index()
       |> Enum.reduce(chk, fn {g, i}, acc ->
-        if band(bsr(top, i), 1) == 1, do: bxor(acc, g), else: acc
+        if (top >>> i &&& 1) == 1, do: bxor(acc, g), else: acc
       end)
     end)
   end

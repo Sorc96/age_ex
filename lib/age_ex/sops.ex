@@ -177,7 +177,7 @@ defmodule AgeEx.Sops do
   defp data_key(entries, identities) do
     Enum.reduce_while(entries, {:error, :no_match}, fn enc, no_match ->
       case AgeEx.decrypt(enc, identities) do
-        {:ok, <<_::binary-size(32)>> = key} -> {:halt, {:ok, key}}
+        {:ok, <<_::binary-32>> = key} -> {:halt, {:ok, key}}
         {:error, :invalid_identity} = error -> {:halt, error}
         _ -> {:cont, no_match}
       end
@@ -364,8 +364,8 @@ defmodule AgeEx.Sops do
          ["data:" <> data, "iv:" <> iv, "tag:" <> tag, "type:" <> type] <-
            String.split(fields, ","),
          {:ok, ciphertext} <- Base.decode64(data),
-         {:ok, <<_::binary-size(32)>> = iv} <- Base.decode64(iv),
-         {:ok, <<_::binary-size(16)>> = tag} <- Base.decode64(tag) do
+         {:ok, <<_::binary-32>> = iv} <- Base.decode64(iv),
+         {:ok, <<_::binary-16>> = tag} <- Base.decode64(tag) do
       {:ok, {{ciphertext, iv, tag}, type}}
     else
       _ -> {:error, :invalid_document}

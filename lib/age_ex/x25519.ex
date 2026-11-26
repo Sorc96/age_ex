@@ -44,7 +44,7 @@ defmodule AgeEx.X25519 do
   end
 
   defp unwrap_one(%{args: [share], body: <<_::binary-32>> = body}, secret, public) do
-    with {:ok, <<_::binary-size(32)>> = share} <- Header.decode_b64(share),
+    with {:ok, <<_::binary-32>> = share} <- Header.decode_b64(share),
          {:ok, shared} <- Crypto.x25519(secret, share) do
       key = Crypto.hkdf(shared, share <> public, @label)
 

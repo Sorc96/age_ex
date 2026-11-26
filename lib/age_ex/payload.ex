@@ -20,7 +20,7 @@ defmodule AgeEx.Payload do
   # The C2SP test vectors count a missing or short nonce as a header failure.
   @spec decrypt(binary(), binary()) ::
           {:ok, binary()} | {:error, :header_failure | :payload_failure}
-  def decrypt(file_key, <<nonce::binary-size(16), chunks::binary>>) do
+  def decrypt(file_key, <<nonce::binary-16, chunks::binary>>) do
     key = Crypto.hkdf(file_key, nonce, "payload")
     open_chunks(key, chunks, 0, [])
   end
