@@ -5,11 +5,11 @@ defmodule AgeEx.Bech32 do
 
   import Bitwise
 
-  @charset "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-  @chars @charset |> String.to_charlist() |> List.to_tuple()
+  @charset ~c"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+  @chars List.to_tuple(@charset)
   @generator [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
 
-  for {char, value} <- Enum.with_index(String.to_charlist(@charset)) do
+  for {char, value} <- Enum.with_index(@charset) do
     defp value(unquote(char)), do: {:ok, unquote(value)}
   end
 
