@@ -31,6 +31,8 @@ defmodule AgeEx.Sops do
   in the file (PGP, KMS) are ignored.
   """
 
+  alias AgeEx.Sops.{Metadata, Value}
+
   @type error ::
           :invalid_identity
           | :invalid_document
@@ -97,7 +99,8 @@ defmodule AgeEx.Sops do
 
     {sops, tree} = Enum.split_with(items, &match?({"sops_" <> _, _}, &1))
 
-    with {:ok, metadata} <- flat_metadata(for {"sops_" <> name, value} <- sops, do: {name, value}),
+    with {:ok, metadata} <-
+           Metadata.from_flat(for {"sops_" <> name, value} <- sops, do: {name, value}),
          do: {:ok, tree, metadata}
   end
 
@@ -141,7 +144,8 @@ defmodule AgeEx.Sops do
     with {:ok, sections} <- AgeEx.Sops.Ini.parse(document),
          {[{"sops", _comment, keys}], sections} <-
            Enum.split_with(sections, &match?({"sops", _, _}, &1)),
-         {:ok, metadata} <- flat_metadata(for {name, value, _comment} <- keys, do: {name, value}) do
+         {:ok, metadata} <-
+           Metadata.from_flat(for {name, value, _comment} <- keys, do: {name, value}) do
       {:ok, Enum.map(sections, &ini_section/1), metadata}
     else
       {:error, _reason} = error -> error
@@ -167,58 +171,6 @@ defmodule AgeEx.Sops do
   defp ini_comment(";" <> _ = text), do: [{:comment, Regex.replace(~r/\A[; ]+/, text, "")}]
   defp ini_comment("#" <> _ = text), do: [{:comment, Regex.replace(~r/\A[# ]+/, text, "")}]
 
-  defp flat_metadata(pairs) do
-    metadata(unflatten(for {name, value} <- pairs, do: {tokenize(name), value}))
-  end
-
-  # A flat file keeps each metadata value under one name that holds the path,
-  # for example "age__list_0__map_enc" for the "enc" field of the first "age"
-  # entry. The path becomes a list of map keys (strings) and list indexes.
-  defp tokenize(name) do
-    [first | rest] = Regex.split(~r/__(?:map|list)_/, name, include_captures: true)
-    [first | path_tokens(rest)]
-  end
-
-  defp path_tokens([]), do: []
-  defp path_tokens(["__map_", key | rest]), do: [key | path_tokens(rest)]
-
-  defp path_tokens(["__list_", index | rest]) do
-    case Integer.parse(index) do
-      {index, ""} when index >= 0 -> [index | path_tokens(rest)]
-      _ -> fail(:invalid_document)
-    end
-  end
-
-  # Builds the nested metadata from {path, value} entries. As in SOPS, a
-  # duplicate path, a path that is both a value and a parent, and a list with
-  # a missing index are invalid.
-  defp unflatten([{[], value}]), do: value
-
-  defp unflatten(entries) do
-    groups =
-      Enum.group_by(
-        entries,
-        fn
-          {[token | _rest], _value} -> token
-          {[], _value} -> fail(:invalid_document)
-        end,
-        fn {[_token | rest], value} -> {rest, value} end
-      )
-
-    tokens = Enum.sort(Map.keys(groups))
-
-    cond do
-      Enum.all?(tokens, &is_binary/1) ->
-        Map.new(groups, fn {key, entries} -> {key, unflatten(entries)} end)
-
-      tokens == Enum.to_list(0..(length(tokens) - 1)//1) ->
-        Enum.map(tokens, &unflatten(groups[&1]))
-
-      true ->
-        fail(:invalid_document)
-    end
-  end
-
   # The binary format is a JSON file with one string value, "data".
   defp parse_binary(document) do
     case parse_json(document) do
@@ -240,7 +192,7 @@ defmodule AgeEx.Sops do
     with {{:object, pairs}, _acc, rest} <- JSON.decode(document, nil, decoders),
          true <- rest =~ ~r/\A[ \t\n\r]*\z/,
          {[{"sops", sops}], tree} <- Enum.split_with(pairs, &match?({"sops", _}, &1)),
-         {:ok, metadata} <- metadata(to_map(sops)) do
+         {:ok, metadata} <- Metadata.from_map(to_map(sops)) do
       {:ok, tree, metadata}
     else
       {:error, :unsupported} = error -> error
@@ -251,94 +203,6 @@ defmodule AgeEx.Sops do
   defp to_map({:object, pairs}), do: Map.new(pairs, fn {key, value} -> {key, to_map(value)} end)
   defp to_map(list) when is_list(list), do: Enum.map(list, &to_map/1)
   defp to_map(value), do: value
-
-  defp metadata(%{"mac" => mac, "lastmodified" => lastmodified} = sops)
-       when is_binary(mac) and is_binary(lastmodified) do
-    if Map.has_key?(sops, "key_groups") do
-      {:error, :unsupported}
-    else
-      with {:ok, rule} <- rule(sops),
-           {:ok, mac_only_encrypted} <- metadata_bool(sops["mac_only_encrypted"]) do
-        {:ok,
-         %{
-           mac: mac,
-           lastmodified: lastmodified,
-           data_keys: for(%{"enc" => enc} when is_binary(enc) <- List.wrap(sops["age"]), do: enc),
-           rule: rule,
-           mac_only_encrypted: mac_only_encrypted
-         }}
-      end
-    end
-  end
-
-  defp metadata(_sops), do: {:error, :invalid_document}
-
-  # The values that Go's strconv.ParseBool accepts.
-  @go_true ~w(1 t T TRUE true True)
-  @go_false ~w(0 f F FALSE false False)
-
-  # SOPS reads the metadata with weak types. Thus a flat file, such as dotenv,
-  # can give a bool as text.
-  defp metadata_bool(value) when value in [nil, false, ""], do: {:ok, false}
-  defp metadata_bool(value) when value in [true | @go_true], do: {:ok, true}
-  defp metadata_bool(value) when value in @go_false, do: {:ok, false}
-  defp metadata_bool(_value), do: {:error, :invalid_document}
-
-  # Each rule gives what it matches (keys or comments), how it matches, and
-  # whether a match makes a value encrypted or not encrypted.
-  @rules %{
-    "unencrypted_suffix" => {:key, :suffix, false},
-    "encrypted_suffix" => {:key, :suffix, true},
-    "unencrypted_regex" => {:key, :regex, false},
-    "encrypted_regex" => {:key, :regex, true},
-    "unencrypted_comment_regex" => {:comment, :regex, false},
-    "encrypted_comment_regex" => {:comment, :regex, true}
-  }
-
-  # SOPS allows one rule in a file. With no rule, it uses "_unencrypted".
-  defp rule(sops) do
-    case for {name, spec} <- @rules, sops[name] not in [nil, ""], do: {spec, sops[name]} do
-      [] ->
-        {:ok, %{target: :key, pattern: {:suffix, "_unencrypted"}, encrypt_on_match: false}}
-
-      [{{target, kind, encrypt_on_match}, source}] when is_binary(source) ->
-        with {:ok, pattern} <- pattern(kind, source),
-             do: {:ok, %{target: target, pattern: pattern, encrypt_on_match: encrypt_on_match}}
-
-      _ ->
-        {:error, :invalid_document}
-    end
-  end
-
-  defp pattern(:suffix, suffix), do: {:ok, {:suffix, suffix}}
-
-  defp pattern(:regex, source) do
-    case Regex.compile(source, "u") do
-      {:ok, regex} -> {:ok, {:regex, regex}}
-      {:error, _} -> {:error, :invalid_document}
-    end
-  end
-
-  # A value is encrypted or not by whether the rule matches a key on its path,
-  # or a comment before it. The walk keeps this as a flag, so each key and
-  # each comment is checked at most once. SOPS matches the comment text as the
-  # file stores it, so an encrypted comment is matched as its "ENC[...]" text.
-  defp matches?(%{target: target, pattern: pattern}, target, text),
-    do: pattern_matches?(pattern, text)
-
-  defp matches?(_rule, _target, _text), do: false
-
-  defp pattern_matches?({:suffix, suffix}, text), do: String.ends_with?(text, suffix)
-
-  # Regex.match?/2 gives false when PCRE stops at its match limit. A pattern
-  # that needs that much work makes the document invalid.
-  defp pattern_matches?({:regex, regex}, text) do
-    case :re.run(text, regex.re_pattern, [:report_errors, capture: :none]) do
-      :match -> true
-      :nomatch -> false
-      {:error, _reason} -> fail(:invalid_document)
-    end
-  end
 
   defp data_key(entries, identities) do
     Enum.reduce_while(entries, {:error, :no_match}, fn enc, no_match ->
@@ -363,7 +227,8 @@ defmodule AgeEx.Sops do
           do: :crypto.hash_update(hash, @mac_only_prefix),
           else: hash
 
-      {value, hash} = walk({:object, tree}, [], false, hash, Map.put(metadata, :key, key))
+      state = %{rule: metadata.rule, mac_only_encrypted: metadata.mac_only_encrypted, key: key}
+      {value, hash} = walk({:object, tree}, [], false, hash, state)
       with :ok <- verify_mac(metadata, key, :crypto.hash_final(hash)), do: {:ok, value}
     end
   end
@@ -396,11 +261,12 @@ defmodule AgeEx.Sops do
   defp walk(nil, _path, _matched, hash, _state), do: {nil, hash}
 
   defp walk(leaf, path, matched, hash, state) do
-    if matched == state.rule.encrypt_on_match do
-      {value, mac_bytes} = decrypt_leaf(leaf, path, state.key)
+    if Metadata.encrypted?(state.rule, matched) do
+      aad = Enum.reduce(path, "", &(&1 <> ":" <> &2))
+      {value, mac_bytes} = ok!(Value.decrypt(leaf, aad, state.key))
       {value, :crypto.hash_update(hash, mac_bytes)}
     else
-      {value, mac_bytes} = clear_leaf(leaf)
+      {value, mac_bytes} = ok!(Value.clear(leaf))
 
       if state.mac_only_encrypted,
         do: {value, hash},
@@ -408,143 +274,24 @@ defmodule AgeEx.Sops do
     end
   end
 
-  # Each leaf gives its value and the bytes that SOPS adds to the MAC for it.
-  defp decrypt_leaf(leaf, path, key) when is_binary(leaf) do
-    aad = Enum.reduce(path, "", &(&1 <> ":" <> &2))
+  # The walk keeps the result as a flag, so each key and each comment is
+  # checked at most once.
+  defp matches?(rule, target, text), do: ok!(Metadata.match(rule, target, text))
 
-    with {:ok, {value, type}} <- parse_value(leaf),
-         {:ok, plaintext} <- open(value, key, aad),
-         {:ok, result} <- typed(plaintext, type) do
-      result
-    else
-      {:error, reason} -> fail(reason)
-    end
-  end
-
-  defp decrypt_leaf(_leaf, _path, _key), do: fail(:invalid_document)
-
-  defp clear_leaf(leaf) when is_binary(leaf), do: {leaf, leaf}
-  defp clear_leaf(true), do: {true, "True"}
-  defp clear_leaf(false), do: {false, "False"}
-
-  defp clear_leaf({:number, text}) do
-    case Float.parse(text) do
-      {float, ""} -> number(float)
-      _ -> fail(:invalid_document)
-    end
-  end
-
-  defp typed(plaintext, type) when type in ["str", "bytes"], do: {:ok, {plaintext, plaintext}}
-
-  defp typed(plaintext, "int") do
-    case Integer.parse(plaintext) do
-      {int, ""} -> {:ok, {int, Integer.to_string(int)}}
-      _ -> {:error, :invalid_document}
-    end
-  end
-
-  defp typed(plaintext, "float") do
-    case Float.parse(plaintext) do
-      {float, ""} -> {:ok, number(float)}
-      _ -> {:error, :invalid_document}
-    end
-  end
-
-  defp typed(plaintext, "bool") when plaintext in @go_true, do: {:ok, {true, "True"}}
-  defp typed(plaintext, "bool") when plaintext in @go_false, do: {:ok, {false, "False"}}
-
-  defp typed(_plaintext, _type), do: {:error, :invalid_document}
-
-  defp number(float) do
-    value = if trunc(float) == float, do: trunc(float), else: float
-    {value, format_float(float)}
-  end
-
-  # Go's strconv.FormatFloat(f, 'f', -1, 64): the shortest digits that give the
-  # same float, with no exponent. For example 1.0e21 is "1" and 21 zeros.
-  defp format_float(float) do
-    {sign, short} =
-      case :erlang.float_to_binary(float, [:short]) do
-        "-" <> short -> {"-", short}
-        short -> {"", short}
-      end
-
-    {mantissa, exponent} =
-      case String.split(short, "e") do
-        [mantissa] -> {mantissa, 0}
-        [mantissa, exponent] -> {mantissa, String.to_integer(exponent)}
-      end
-
-    [int, fraction] = String.split(mantissa, ".")
-    all = int <> fraction
-    significant = String.trim_leading(all, "0")
-    # The position of the decimal point in the significant digits.
-    point = byte_size(int) + exponent - (byte_size(all) - byte_size(significant))
-    digits = String.trim_trailing(significant, "0")
-    size = byte_size(digits)
-
-    cond do
-      digits == "" ->
-        sign <> "0"
-
-      point <= 0 ->
-        sign <> "0." <> String.duplicate("0", -point) <> digits
-
-      point >= size ->
-        sign <> digits <> String.duplicate("0", point - size)
-
-      true ->
-        sign <> binary_part(digits, 0, point) <> "." <> binary_part(digits, point, size - point)
-    end
-  end
+  defp ok!({:ok, value}), do: value
+  defp ok!({:error, reason}), do: fail(reason)
 
   defp fail(reason), do: throw({__MODULE__, reason})
 
-  defp verify_mac(%{mac: mac, lastmodified: lastmodified}, key, digest) do
+  defp verify_mac(%Metadata{mac: mac, lastmodified: lastmodified}, key, digest) do
     expected = Base.encode16(digest)
 
-    with {:ok, {value, "str"}} <- parse_value(mac),
-         {:ok, file_mac} when byte_size(file_mac) == byte_size(expected) <-
-           open(value, key, lastmodified),
+    with {:ok, file_mac, "str"} when byte_size(file_mac) == byte_size(expected) <-
+           Value.open(mac, lastmodified, key),
          true <- :crypto.hash_equals(file_mac, expected) do
       :ok
     else
       _ -> {:error, :mac_mismatch}
     end
-  end
-
-  # SOPS stores an empty value as "" without encryption. Other values look like
-  # "ENC[AES256_GCM,data:<base64>,iv:<base64>,tag:<base64>,type:<type>]".
-  # SOPS always writes a 32-byte IV. OpenSSL raises for some other sizes, and
-  # the exception would show the data key.
-  defp parse_value(""), do: {:ok, {:empty, "str"}}
-
-  defp parse_value("ENC[AES256_GCM," <> rest) do
-    with true <- String.ends_with?(rest, "]"),
-         fields = binary_part(rest, 0, byte_size(rest) - 1),
-         ["data:" <> data, "iv:" <> iv, "tag:" <> tag, "type:" <> type] <-
-           String.split(fields, ","),
-         {:ok, ciphertext} <- Base.decode64(data),
-         {:ok, <<_::binary-32>> = iv} <- Base.decode64(iv),
-         {:ok, <<_::binary-16>> = tag} <- Base.decode64(tag) do
-      {:ok, {{ciphertext, iv, tag}, type}}
-    else
-      _ -> {:error, :invalid_document}
-    end
-  end
-
-  defp parse_value(_value), do: {:error, :invalid_document}
-
-  defp open(:empty, _key, _aad), do: {:ok, ""}
-
-  # An exception from OpenSSL holds the key in its arguments, so it must not
-  # get out of this function.
-  defp open({ciphertext, iv, tag}, key, aad) do
-    case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, aad, tag, false) do
-      :error -> {:error, :decrypt_failure}
-      plaintext -> {:ok, plaintext}
-    end
-  rescue
-    _ in [ArgumentError, ErlangError] -> {:error, :invalid_document}
   end
 end
