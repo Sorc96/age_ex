@@ -17,4 +17,10 @@ exclude =
     true -> []
   end
 
+# The YubiKey plugin tests also need age-plugin-yubikey, but no YubiKey.
+exclude =
+  if age_version != nil and is_binary(System.find_executable("age-plugin-yubikey")),
+    do: exclude,
+    else: [:age_plugin_yubikey | exclude]
+
 ExUnit.start(exclude: exclude)

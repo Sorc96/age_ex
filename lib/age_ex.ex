@@ -10,8 +10,12 @@ defmodule AgeEx do
   3.5 or later in OTP. Without it, the operations that need ML-KEM return
   `{:error, :unsupported}`.
 
-  Not supported: passphrases (scrypt), SSH keys, plugins. All data stays in
-  memory.
+  `encrypt/3` also accepts YubiKey recipients (`age1yubikey1...`) from
+  [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey). Only the
+  YubiKey can decrypt them, with the `age` CLI and the plugin.
+
+  Not supported: passphrases (scrypt), SSH keys, other plugins. All data stays
+  in memory.
 
   ## Example
 
@@ -20,12 +24,12 @@ defmodule AgeEx do
       {:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
   """
 
-  alias AgeEx.{Armor, Bech32, Header, MLKEM768X25519, Payload, X25519}
+  alias AgeEx.{Armor, Bech32, Header, MLKEM768X25519, Payload, PIVP256, X25519}
 
   @typedoc "A private key: `AGE-SECRET-KEY-1...` or `AGE-SECRET-KEY-PQ-1...`."
   @type identity :: String.t()
 
-  @typedoc "A public key: `age1...` or `age1pq1...`."
+  @typedoc "A public key: `age1...`, `age1pq1...` or `age1yubikey1...`."
   @type recipient :: String.t()
 
   @typedoc """
@@ -91,9 +95,9 @@ defmodule AgeEx do
   @doc """
   Encrypts `plaintext` to one recipient or a list of them.
 
-  Post-quantum and X25519 recipients cannot be mixed, because the file would
-  then have no protection against quantum computers. The `age` CLI refuses
-  this too.
+  Post-quantum recipients cannot be mixed with X25519 or YubiKey recipients,
+  because the file would then have no protection against quantum computers.
+  The `age` CLI refuses this too.
 
   ## Options
 
@@ -147,7 +151,7 @@ defmodule AgeEx do
   end
 
   defp check_compatible(keys) do
-    case keys |> Enum.map(&elem(&1, 0)) |> Enum.uniq() do
+    case keys |> Enum.map(fn {type, _key} -> type == MLKEM768X25519 end) |> Enum.uniq() do
       [_type] -> :ok
       _ -> {:error, :incompatible_recipients}
     end
@@ -183,6 +187,10 @@ defmodule AgeEx do
 
   defp parse_recipient_key("age1pq", <<_::binary-1216>> = key),
     do: {:ok, {MLKEM768X25519, key}}
+
+  # A compressed P-256 point. wrap/2 checks that it is on the curve.
+  defp parse_recipient_key("age1yubikey", <<prefix, _::binary-32>> = key) when prefix in [2, 3],
+    do: {:ok, {PIVP256, key}}
 
   defp parse_recipient_key(_hrp, _key), do: {:error, :invalid_recipient}
 

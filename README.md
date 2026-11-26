@@ -13,8 +13,13 @@ Two key types work:
   OpenSSL 3.5 or later. Without it, the operations that need ML-KEM return
   `{:error, :unsupported}`.
 
-Not supported: passphrases (scrypt), SSH keys, plugins. All data stays in
-memory.
+`AgeEx.encrypt/3` also accepts YubiKey recipients (`age1yubikey1...`) from
+[age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey). AgeEx
+cannot decrypt these files. Only the YubiKey can, with the `age` CLI and the
+plugin.
+
+Not supported: passphrases (scrypt), SSH keys, other plugins. All data stays
+in memory.
 
 ## Installation
 
@@ -44,7 +49,7 @@ Errors are `{:error, reason}`. The decrypt reasons are `:armor_failure`,
 `:header_failure`, `:no_match`, `:hmac_failure` and `:payload_failure`.
 `decrypt/2` returns no plaintext unless the whole file authenticates.
 `encrypt/3` returns `:incompatible_recipients` for a mix of post-quantum and
-X25519 recipients, as the `age` CLI does. The file would otherwise have no
+other recipients, as the `age` CLI does. The file would otherwise have no
 protection against quantum computers.
 
 ## SOPS files

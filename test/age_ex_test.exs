@@ -115,6 +115,93 @@ defmodule AgeExTest do
     assert AgeEx.parse_identities("#{identity}\nnot a key\n") == {:error, :invalid_identity}
   end
 
+  # A YubiKey keeps its P-256 key inside. These tests use a software key and
+  # decrypt with piv_decrypt/3, which follows age-plugin-yubikey.
+  describe "YubiKey recipients" do
+    setup do
+      p256_key()
+    end
+
+    test "only the P-256 key decrypts", %{recipient: recipient} = key do
+      {:ok, file} = AgeEx.encrypt("data", recipient)
+      assert piv_decrypt(file, key) == {:ok, "data"}
+      assert piv_decrypt(file, p256_key()) == :no_match
+    end
+
+    test "the stanza has the tag of the key", %{recipient: recipient, public: public} do
+      {:ok, file} = AgeEx.encrypt("data", recipient)
+      {:ok, %{stanzas: [stanza]}, _payload} = AgeEx.Header.parse(file)
+      tag = AgeEx.Header.encode_b64(binary_part(:crypto.hash(:sha256, public), 0, 4))
+      assert %{type: "piv-p256", args: [^tag, share], body: <<_::binary-32>>} = stanza
+      assert {:ok, <<prefix, _::binary-32>>} = AgeEx.Header.decode_b64(share)
+      assert prefix in [2, 3]
+    end
+
+    test "can be mixed with X25519 but not with post-quantum recipients",
+         %{recipient: recipient} = key do
+      x25519 = AgeEx.generate_identity()
+      {:ok, file} = AgeEx.encrypt("data", [recipient, x25519.recipient])
+      assert piv_decrypt(file, key) == {:ok, "data"}
+      assert AgeEx.decrypt(file, x25519.identity) == {:ok, "data"}
+
+      pq = AgeEx.generate_identity(post_quantum: true)
+
+      assert AgeEx.encrypt("data", [recipient, pq.recipient]) ==
+               {:error, :incompatible_recipients}
+    end
+
+    test "a point that is not a compressed point on the curve is refused", %{public: public} do
+      <<_prefix, x::binary-32>> = public
+
+      for key <- [<<4, x::binary>>, <<2, 1::256>>, <<2, -1::256>>, binary_part(public, 0, 32)] do
+        assert AgeEx.encrypt("data", AgeEx.Bech32.encode("age1yubikey", key)) ==
+                 {:error, :invalid_recipient}
+      end
+    end
+  end
+
+  describe "interop with age-plugin-yubikey" do
+    @describetag :age_plugin_yubikey
+    @describetag :tmp_dir
+
+    # The plugin encrypts in software, with no YubiKey.
+    test "piv_decrypt/3 decrypts the plugin output", %{tmp_dir: dir} do
+      %{recipient: recipient} = key = p256_key()
+      plain_path = Path.join(dir, "plain")
+      out_path = Path.join(dir, "out.age")
+      File.write!(plain_path, "data")
+
+      {_, 0} =
+        System.cmd("age", ["-r", recipient, "-o", out_path, plain_path], stderr_to_stdout: true)
+
+      assert piv_decrypt(File.read!(out_path), key) == {:ok, "data"}
+    end
+  end
+
+  defp p256_key do
+    {<<4, x::binary-32, y::binary-32>>, secret} = :crypto.generate_key(:ecdh, :secp256r1)
+    public = <<2 + rem(:binary.last(y), 2), x::binary>>
+    %{secret: secret, public: public, recipient: AgeEx.Bech32.encode("age1yubikey", public)}
+  end
+
+  defp piv_decrypt(file, %{secret: secret, public: public}) do
+    {:ok, header, payload} = AgeEx.Header.parse(file)
+    tag = AgeEx.Header.encode_b64(binary_part(:crypto.hash(:sha256, public), 0, 4))
+
+    case for(%{type: "piv-p256", args: [^tag, share]} = s <- header.stanzas, do: {share, s.body}) do
+      [{share, body}] ->
+        {:ok, share} = AgeEx.Header.decode_b64(share)
+        shared = :crypto.compute_key(:ecdh, share, secret, :secp256r1)
+        key = AgeEx.Crypto.hkdf(shared, share <> public, "piv-p256")
+        {:ok, file_key} = AgeEx.Crypto.open(key, <<0::96>>, body)
+        :ok = AgeEx.Header.verify_mac(header, file_key)
+        AgeEx.Payload.decrypt(file_key, payload)
+
+      [] ->
+        :no_match
+    end
+  end
+
   # Post-quantum keys need age 1.3 or later (see test_helper.exs).
   for {type, keygen_args, tag} <- [
         {"X25519", [], :age_cli},
