@@ -42,18 +42,13 @@ defmodule AgeEx.Sops do
   @doc "Decrypts the contents of a SOPS binary-format file."
   @spec decrypt(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, binary()} | {:error, error()}
-  def decrypt(document, identities) when is_binary(document) do
-    with {:ok, [{"data", data}] = tree, metadata} when is_binary(data) <- parse_json(document),
-         {:ok, %{"data" => plaintext}} when is_binary(plaintext) <-
-           decrypt_tree(tree, metadata, identities) do
-      {:ok, plaintext}
-    else
-      {:error, _reason} = error -> error
-      _ -> {:error, :invalid_document}
+  def decrypt(document, identities) do
+    case run(document, identities, &parse_binary/1) do
+      {:ok, %{"data" => plaintext}} when is_binary(plaintext) -> {:ok, plaintext}
+      {:ok, _data} -> {:error, :invalid_document}
+      error -> error
     end
   end
-
-  def decrypt(_document, _identities), do: raise(ArgumentError, "the document must be a binary")
 
   @doc """
   Decrypts a SOPS JSON file to the terms that `JSON.decode/1` gives.
@@ -64,14 +59,7 @@ defmodule AgeEx.Sops do
   """
   @spec decrypt_json(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, map()} | {:error, error()}
-  def decrypt_json(document, identities) when is_binary(document) do
-    with {:ok, tree, metadata} <- parse_json(document) do
-      decrypt_tree(tree, metadata, identities)
-    end
-  end
-
-  def decrypt_json(_document, _identities),
-    do: raise(ArgumentError, "the document must be a binary")
+  def decrypt_json(document, identities), do: run(document, identities, &parse_json/1)
 
   @doc """
   Decrypts a SOPS dotenv file to a map of names to values.
@@ -84,14 +72,7 @@ defmodule AgeEx.Sops do
   """
   @spec decrypt_dotenv(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, %{String.t() => term()}} | {:error, error()}
-  def decrypt_dotenv(document, identities) when is_binary(document) do
-    with {:ok, tree, metadata} <- parse_dotenv(document) do
-      decrypt_tree(tree, metadata, identities)
-    end
-  end
-
-  def decrypt_dotenv(_document, _identities),
-    do: raise(ArgumentError, "the document must be a binary")
+  def decrypt_dotenv(document, identities), do: run(document, identities, &parse_dotenv/1)
 
   # As in SOPS: each line that is not empty is a comment ("#" first), or a
   # name and a value split at the first "=". The lines with names that start
@@ -118,8 +99,6 @@ defmodule AgeEx.Sops do
 
     with {:ok, metadata} <- flat_metadata(for {"sops_" <> name, value} <- sops, do: {name, value}),
          do: {:ok, tree, metadata}
-  catch
-    {__MODULE__, reason} -> {:error, reason}
   end
 
   @doc """
@@ -137,20 +116,29 @@ defmodule AgeEx.Sops do
   """
   @spec decrypt_ini(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, %{String.t() => %{String.t() => term()}}} | {:error, error()}
-  def decrypt_ini(document, identities) when is_binary(document) do
-    with {:ok, tree, metadata} <- parse_ini(document) do
+  def decrypt_ini(document, identities), do: run(document, identities, &parse_ini/1)
+
+  # All public functions start here. The parsers and the walk call fail/1 for
+  # a bad document, and this function catches it. A FunctionClauseError would
+  # show the identities in its arguments, so a document that is not a binary
+  # gives an ArgumentError.
+  defp run(document, identities, parse) when is_binary(document) do
+    with {:ok, tree, metadata} <- parse.(document) do
       decrypt_tree(tree, metadata, identities)
     end
+  catch
+    {__MODULE__, reason} -> {:error, reason}
   end
 
-  def decrypt_ini(_document, _identities),
+  defp run(_document, _identities, _parse),
     do: raise(ArgumentError, "the document must be a binary")
 
   # The "sops" section holds the metadata, with flat key names as in dotenv
   # but without the "sops_" prefix.
   defp parse_ini(document) do
-    with true <- String.valid?(document),
-         {:ok, sections} <- AgeEx.Sops.Ini.parse(document),
+    if not String.valid?(document), do: fail(:invalid_document)
+
+    with {:ok, sections} <- AgeEx.Sops.Ini.parse(document),
          {[{"sops", _comment, keys}], sections} <-
            Enum.split_with(sections, &match?({"sops", _, _}, &1)),
          {:ok, metadata} <- flat_metadata(for {name, value, _comment} <- keys, do: {name, value}) do
@@ -181,8 +169,6 @@ defmodule AgeEx.Sops do
 
   defp flat_metadata(pairs) do
     metadata(unflatten(for {name, value} <- pairs, do: {tokenize(name), value}))
-  catch
-    {__MODULE__, reason} -> {:error, reason}
   end
 
   # A flat file keeps each metadata value under one name that holds the path,
@@ -230,6 +216,15 @@ defmodule AgeEx.Sops do
 
       true ->
         fail(:invalid_document)
+    end
+  end
+
+  # The binary format is a JSON file with one string value, "data".
+  defp parse_binary(document) do
+    case parse_json(document) do
+      {:ok, [{"data", data}], _metadata} = result when is_binary(data) -> result
+      {:ok, _tree, _metadata} -> {:error, :invalid_document}
+      error -> error
     end
   end
 
@@ -289,81 +284,61 @@ defmodule AgeEx.Sops do
   defp metadata_bool(value) when value in @go_false, do: {:ok, false}
   defp metadata_bool(_value), do: {:error, :invalid_document}
 
-  @rules ~w(unencrypted_suffix encrypted_suffix unencrypted_regex encrypted_regex
-            unencrypted_comment_regex encrypted_comment_regex)
+  # Each rule gives what it matches (keys or comments), how it matches, and
+  # whether a match makes a value encrypted or not encrypted.
+  @rules %{
+    "unencrypted_suffix" => {:key, :suffix, false},
+    "encrypted_suffix" => {:key, :suffix, true},
+    "unencrypted_regex" => {:key, :regex, false},
+    "encrypted_regex" => {:key, :regex, true},
+    "unencrypted_comment_regex" => {:comment, :regex, false},
+    "encrypted_comment_regex" => {:comment, :regex, true}
+  }
 
   # SOPS allows one rule in a file. With no rule, it uses "_unencrypted".
   defp rule(sops) do
-    case for name <- @rules, sops[name] not in [nil, ""], do: {name, sops[name]} do
+    case for {name, spec} <- @rules, sops[name] not in [nil, ""], do: {spec, sops[name]} do
       [] ->
-        {:ok, {:unencrypted_suffix, "_unencrypted"}}
+        {:ok, %{target: :key, pattern: {:suffix, "_unencrypted"}, encrypt_on_match: false}}
 
-      [{"unencrypted_suffix", suffix}] when is_binary(suffix) ->
-        {:ok, {:unencrypted_suffix, suffix}}
-
-      [{"encrypted_suffix", suffix}] when is_binary(suffix) ->
-        {:ok, {:encrypted_suffix, suffix}}
-
-      [{"unencrypted_regex", regex}] when is_binary(regex) ->
-        compile_rule(:unencrypted_regex, regex)
-
-      [{"encrypted_regex", regex}] when is_binary(regex) ->
-        compile_rule(:encrypted_regex, regex)
-
-      [{"unencrypted_comment_regex", regex}] when is_binary(regex) ->
-        compile_rule(:unencrypted_comment_regex, regex)
-
-      [{"encrypted_comment_regex", regex}] when is_binary(regex) ->
-        compile_rule(:encrypted_comment_regex, regex)
+      [{{target, kind, encrypt_on_match}, source}] when is_binary(source) ->
+        with {:ok, pattern} <- pattern(kind, source),
+             do: {:ok, %{target: target, pattern: pattern, encrypt_on_match: encrypt_on_match}}
 
       _ ->
         {:error, :invalid_document}
     end
   end
 
-  defp compile_rule(name, regex) do
-    case Regex.compile(regex, "u") do
-      {:ok, regex} -> {:ok, {name, regex}}
+  defp pattern(:suffix, suffix), do: {:ok, {:suffix, suffix}}
+
+  defp pattern(:regex, source) do
+    case Regex.compile(source, "u") do
+      {:ok, regex} -> {:ok, {:regex, regex}}
       {:error, _} -> {:error, :invalid_document}
     end
   end
 
   # A value is encrypted or not by whether the rule matches a key on its path,
   # or a comment before it. The walk keeps this as a flag, so each key and
-  # each comment is checked at most once.
-  defp key_matches?({rule, suffix}, key) when rule in [:unencrypted_suffix, :encrypted_suffix],
-    do: String.ends_with?(key, suffix)
+  # each comment is checked at most once. SOPS matches the comment text as the
+  # file stores it, so an encrypted comment is matched as its "ENC[...]" text.
+  defp matches?(%{target: target, pattern: pattern}, target, text),
+    do: pattern_matches?(pattern, text)
 
-  defp key_matches?({rule, regex}, key) when rule in [:unencrypted_regex, :encrypted_regex],
-    do: regex_matches?(regex, key)
+  defp matches?(_rule, _target, _text), do: false
 
-  defp key_matches?(_comment_rule, _key), do: false
-
-  # SOPS matches the comment text as the file stores it, so an encrypted
-  # comment is matched as its "ENC[...]" text.
-  defp comment_matches?({rule, regex}, text)
-       when rule in [:unencrypted_comment_regex, :encrypted_comment_regex],
-       do: regex_matches?(regex, text)
-
-  defp comment_matches?(_key_rule, _text), do: false
+  defp pattern_matches?({:suffix, suffix}, text), do: String.ends_with?(text, suffix)
 
   # Regex.match?/2 gives false when PCRE stops at its match limit. A pattern
   # that needs that much work makes the document invalid.
-  defp regex_matches?(regex, text) do
+  defp pattern_matches?({:regex, regex}, text) do
     case :re.run(text, regex.re_pattern, [:report_errors, capture: :none]) do
       :match -> true
       :nomatch -> false
       {:error, _reason} -> fail(:invalid_document)
     end
   end
-
-  defp encrypted?({rule, _}, matched)
-       when rule in [:unencrypted_suffix, :unencrypted_regex, :unencrypted_comment_regex],
-       do: not matched
-
-  defp encrypted?({rule, _}, matched)
-       when rule in [:encrypted_suffix, :encrypted_regex, :encrypted_comment_regex],
-       do: matched
 
   defp data_key(entries, identities) do
     Enum.reduce_while(entries, {:error, :no_match}, fn enc, no_match ->
@@ -388,14 +363,8 @@ defmodule AgeEx.Sops do
           do: :crypto.hash_update(hash, @mac_only_prefix),
           else: hash
 
-      try do
-        walk({:object, tree}, [], false, hash, Map.put(metadata, :key, key))
-      catch
-        {__MODULE__, reason} -> {:error, reason}
-      else
-        {value, hash} ->
-          with :ok <- verify_mac(metadata, key, :crypto.hash_final(hash)), do: {:ok, value}
-      end
+      {value, hash} = walk({:object, tree}, [], false, hash, Map.put(metadata, :key, key))
+      with :ok <- verify_mac(metadata, key, :crypto.hash_final(hash)), do: {:ok, value}
     end
   end
 
@@ -407,10 +376,10 @@ defmodule AgeEx.Sops do
     {pairs, {hash, _matched}} =
       Enum.flat_map_reduce(items, {hash, matched}, fn
         {:comment, text}, {hash, active} ->
-          {[], {hash, active or comment_matches?(state.rule, text)}}
+          {[], {hash, active or matches?(state.rule, :comment, text)}}
 
         {key, value}, {hash, active} ->
-          active = active or key_matches?(state.rule, key)
+          active = active or matches?(state.rule, :key, key)
           {value, hash} = walk(value, [key | path], active, hash, state)
           {[{key, value}], {hash, matched}}
       end)
@@ -427,7 +396,7 @@ defmodule AgeEx.Sops do
   defp walk(nil, _path, _matched, hash, _state), do: {nil, hash}
 
   defp walk(leaf, path, matched, hash, state) do
-    if encrypted?(state.rule, matched) do
+    if matched == state.rule.encrypt_on_match do
       {value, mac_bytes} = decrypt_leaf(leaf, path, state.key)
       {value, :crypto.hash_update(hash, mac_bytes)}
     else

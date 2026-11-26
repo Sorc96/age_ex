@@ -91,6 +91,10 @@ defmodule AgeEx.SopsTest do
       assert AgeEx.Sops.decrypt(fixture("tree.sops.yaml"), key) == {:error, :invalid_document}
       assert AgeEx.Sops.decrypt("not json", key) == {:error, :invalid_document}
       assert AgeEx.Sops.decrypt(~s({"data": "x", "sops": {}}), key) == {:error, :invalid_document}
+
+      number_data = fixture("number_data.sops.json")
+      assert AgeEx.Sops.decrypt_json(number_data, key) == {:ok, %{"data" => 5}}
+      assert AgeEx.Sops.decrypt(number_data, key) == {:error, :invalid_document}
     end
 
     test "a document that is not a binary raises without the identity" do
@@ -275,6 +279,22 @@ defmodule AgeEx.SopsTest do
         )
 
       assert decrypt_json(file) == {:error, :invalid_document}
+    end
+
+    # update_json/2 would change the key order, and the MAC depends on it.
+    test "unencrypted_regex" do
+      with_regex = fn regex ->
+        String.replace(
+          fixture("tree.sops.json"),
+          ~s("unencrypted_suffix": "_unencrypted"),
+          ~s("unencrypted_regex": "#{regex}")
+        )
+      end
+
+      assert decrypt_json(with_regex.("_unencrypted$")) == {:ok, @tree}
+
+      # The clear values under "public_unencrypted" are then read as encrypted.
+      assert decrypt_json(with_regex.("^nothing$")) == {:error, :invalid_document}
     end
 
     test "more than one encryption rule is refused" do

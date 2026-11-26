@@ -35,6 +35,12 @@ printf 'secret: value\n' > tree.yaml
 sops --config /dev/null encrypt --age "$R1" tree.yaml > tree.sops.yaml
 rm tree.yaml
 
+# A JSON file with one "data" value that is not a string. It looks like the
+# binary format, but the binary-format reader must refuse it.
+printf '{"data": 5}\n' > number_data.json
+sops --config /dev/null encrypt --age "$R1" number_data.json > number_data.sops.json
+rm number_data.json
+
 # Check each file against sops itself.
 for f in config.exs.sops empty.sops large.sops; do
   SOPS_AGE_KEY_FILE=key1.txt sops decrypt --input-type json --output-type binary "$f" | sha256sum
