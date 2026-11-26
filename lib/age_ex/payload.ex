@@ -11,7 +11,7 @@ defmodule AgeEx.Payload do
   @spec encrypt(binary(), binary()) :: binary()
   def encrypt(file_key, plaintext) do
     nonce = :crypto.strong_rand_bytes(16)
-    key = AgeEx.hkdf(file_key, nonce, "payload")
+    key = AgeEx.Crypto.hkdf(file_key, nonce, "payload")
     IO.iodata_to_binary([nonce | seal_chunks(key, plaintext, 0)])
   end
 
@@ -19,7 +19,7 @@ defmodule AgeEx.Payload do
   @spec decrypt(binary(), binary()) ::
           {:ok, binary()} | {:error, :header_failure | :payload_failure}
   def decrypt(file_key, <<nonce::binary-size(16), chunks::binary>>) do
-    key = AgeEx.hkdf(file_key, nonce, "payload")
+    key = AgeEx.Crypto.hkdf(file_key, nonce, "payload")
     open_chunks(key, chunks, 0, [])
   end
 

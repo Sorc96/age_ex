@@ -1,12 +1,20 @@
 # AgeEx
 
-The [age v1](https://age-encryption.org/v1) file format with X25519 keys, in
-pure Elixir. It uses only OTP `:crypto` (OTP 25 or later) and has no
-dependencies. Files work with the `age` and `rage` tools in both directions,
-binary or ASCII-armored.
+The [age v1](https://age-encryption.org/v1) file format in pure Elixir. It
+uses only OTP `:crypto` (OTP 28.1 or later) and has no dependencies. Files
+work with the `age` and `rage` tools in both directions, binary or
+ASCII-armored.
 
-Not supported: passphrases (scrypt), SSH keys, post-quantum keys, plugins.
-All data stays in memory.
+Two key types work:
+
+- X25519 keys (`age1...`), as `age-keygen` makes them.
+- Hybrid post-quantum ML-KEM-768 + X25519 keys (`age1pq1...`), as
+  `age-keygen -pq` (age 1.3 or later) makes them. They need OTP linked to
+  OpenSSL 3.5 or later. Without it, the operations that need ML-KEM return
+  `{:error, :unsupported}`.
+
+Not supported: passphrases (scrypt), SSH keys, plugins. All data stays in
+memory.
 
 ## Installation
 
@@ -22,6 +30,7 @@ Make sure to enable the application's deploy key in this repository.
 
 ```elixir
 %{identity: identity, recipient: recipient} = AgeEx.generate_identity()
+# or AgeEx.generate_identity(post_quantum: true)
 
 {:ok, ciphertext} = AgeEx.encrypt("secret", [recipient, "age1..."], armor: true)
 {:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
@@ -34,6 +43,9 @@ Make sure to enable the application's deploy key in this repository.
 Errors are `{:error, reason}`. The decrypt reasons are `:armor_failure`,
 `:header_failure`, `:no_match`, `:hmac_failure` and `:payload_failure`.
 `decrypt/2` returns no plaintext unless the whole file authenticates.
+`encrypt/3` returns `:incompatible_recipients` for a mix of post-quantum and
+X25519 recipients, as the `age` CLI does. The file would otherwise have no
+protection against quantum computers.
 
 ## SOPS files
 
@@ -82,14 +94,15 @@ mix test
 ```
 
 - `test/cctv_test.exs` runs the [C2SP age test vectors](https://github.com/C2SP/CCTV/tree/main/age)
-  in `test/fixtures/cctv`. It uses 104 of the 147 vectors. The other 43 are for
-  passphrase or post-quantum keys only.
+  in `test/fixtures/cctv`. It uses 122 of the 147 vectors. The other 25 are for
+  passphrases only.
 - `test/sops_test.exs` uses files from the `sops` CLI and test keys in
-  `test/fixtures/sops`. `generate.sh` there makes them again. It also checks
+  `test/fixtures/sops`. `generate.sh` there makes them again. It needs age 1.3
+  or later for the post-quantum key. It also checks
   tampered files and the config provider.
 - `test/age_ex_test.exs` checks round trips, and interop with the `age` CLI in
   both directions. The CLI tests run only when `age` and `age-keygen` are on
-  the `PATH`.
+  the `PATH`. The post-quantum CLI tests also need age 1.3 or later.
 
 To update the vectors, copy `age/testdata` from the CCTV repository into
 `test/fixtures/cctv`. Then change the commit in `test/cctv_test.exs`.

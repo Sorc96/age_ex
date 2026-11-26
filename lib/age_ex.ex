@@ -5,8 +5,13 @@ defmodule AgeEx do
   It uses only OTP `:crypto`. Files work with the `age` and `rage` tools in both
   directions, binary or ASCII-armored.
 
-  Not supported: passphrases (scrypt), SSH keys, post-quantum keys, plugins. All
-  data stays in memory.
+  Two key types work: X25519 (`age1...`) and the hybrid post-quantum
+  ML-KEM-768 + X25519 type (`age1pq1...`). The post-quantum type needs OpenSSL
+  3.5 or later in OTP. Without it, the operations that need ML-KEM return
+  `{:error, :unsupported}`.
+
+  Not supported: passphrases (scrypt), SSH keys, plugins. All data stays in
+  memory.
 
   ## Example
 
@@ -15,12 +20,12 @@ defmodule AgeEx do
       {:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
   """
 
-  alias AgeEx.{Armor, Bech32, Header, Payload}
+  alias AgeEx.{Armor, Bech32, Header, MLKEM768X25519, Payload, X25519}
 
-  @typedoc "A private key: `AGE-SECRET-KEY-1...`."
+  @typedoc "A private key: `AGE-SECRET-KEY-1...` or `AGE-SECRET-KEY-PQ-1...`."
   @type identity :: String.t()
 
-  @typedoc "A public key: `age1...`."
+  @typedoc "A public key: `age1...` or `age1pq1...`."
   @type recipient :: String.t()
 
   @typedoc """
@@ -31,26 +36,41 @@ defmodule AgeEx do
           :invalid_identity
           | :invalid_recipient
           | :no_recipients
+          | :incompatible_recipients
+          | :unsupported
           | :armor_failure
           | :header_failure
           | :no_match
           | :hmac_failure
           | :payload_failure
 
-  @x25519_label "age-encryption.org/v1/X25519"
+  # {type module, identity HRP, recipient HRP, recipient key size}. Both
+  # identity keys are 32 bytes.
+  @types [
+    {X25519, "AGE-SECRET-KEY-", "age", 32},
+    {MLKEM768X25519, "AGE-SECRET-KEY-PQ-", "age1pq", 1216}
+  ]
 
-  @doc "Generates a new X25519 key pair."
-  @spec generate_identity() :: %{identity: identity(), recipient: recipient()}
-  def generate_identity do
-    {public, secret} = :crypto.generate_key(:ecdh, :x25519)
-    %{identity: encode_identity(secret), recipient: encode_recipient(public)}
+  @doc """
+  Generates a new key pair.
+
+  ## Options
+
+    * `:post_quantum` - when `true`, makes a hybrid ML-KEM-768 + X25519 key, as
+      `age-keygen -pq` does. Defaults to `false`.
+  """
+  @spec generate_identity(keyword()) :: %{identity: identity(), recipient: recipient()}
+  def generate_identity(opts \\ []) do
+    type = if Keyword.get(opts, :post_quantum, false), do: MLKEM768X25519, else: X25519
+    key = {type, :crypto.strong_rand_bytes(32)}
+    %{identity: encode_identity(key), recipient: encode_recipient(public_key(key))}
   end
 
   @doc "Returns the recipient (public key) of an identity."
   @spec recipient(identity()) :: {:ok, recipient()} | {:error, :invalid_identity}
   def recipient(identity) do
-    with {:ok, secret} <- parse_identity(identity) do
-      {:ok, encode_recipient(public_key(secret))}
+    with {:ok, key} <- parse_identity(identity) do
+      {:ok, encode_recipient(public_key(key))}
     end
   end
 
@@ -78,6 +98,10 @@ defmodule AgeEx do
   @doc """
   Encrypts `plaintext` to one recipient or a list of them.
 
+  Post-quantum and X25519 recipients cannot be mixed, because the file would
+  then have no protection against quantum computers. The `age` CLI refuses
+  this too.
+
   ## Options
 
     * `:armor` - when `true`, returns ASCII-armored text. Defaults to `false`.
@@ -88,7 +112,8 @@ defmodule AgeEx do
     file_key = :crypto.strong_rand_bytes(16)
 
     with {:ok, [_ | _] = keys} <- traverse(List.wrap(recipients), &parse_recipient/1),
-         {:ok, stanzas} <- traverse(keys, &wrap(file_key, &1)) do
+         :ok <- check_compatible(keys),
+         {:ok, stanzas} <- traverse(keys, fn {type, key} -> type.wrap(file_key, key) end) do
       ciphertext =
         Header.encode(stanzas, file_key) <>
           Payload.encrypt(file_key, IO.iodata_to_binary(plaintext))
@@ -108,10 +133,10 @@ defmodule AgeEx do
   """
   @spec decrypt(binary(), identity() | [identity()]) :: {:ok, binary()} | {:error, error()}
   def decrypt(ciphertext, identities) when is_binary(ciphertext) do
-    with {:ok, [_ | _] = secrets} <- traverse(List.wrap(identities), &parse_identity/1),
+    with {:ok, [_ | _] = keys} <- traverse(List.wrap(identities), &parse_identity/1),
          {:ok, ciphertext} <- dearmor(ciphertext),
          {:ok, header, payload} <- Header.parse(ciphertext),
-         {:ok, file_key} <- unwrap(header.stanzas, secrets),
+         {:ok, file_key} <- unwrap(header.stanzas, keys),
          :ok <- Header.verify_mac(header, file_key) do
       Payload.decrypt(file_key, payload)
     else
@@ -120,25 +145,24 @@ defmodule AgeEx do
     end
   end
 
-  @doc false
-  # HKDF-SHA-256 (RFC 5869) for a 32-byte output, which needs one block only.
-  @spec hkdf(binary(), binary(), binary()) :: binary()
-  def hkdf(ikm, salt, info) do
-    prk = :crypto.mac(:hmac, :sha256, salt, ikm)
-    :crypto.mac(:hmac, :sha256, prk, [info, 1])
-  end
-
   defp dearmor(ciphertext) do
     if Armor.armored?(ciphertext), do: Armor.decode(ciphertext), else: {:ok, ciphertext}
   end
 
+  defp check_compatible(keys) do
+    case keys |> Enum.map(&elem(&1, 0)) |> Enum.uniq() do
+      [_type] -> :ok
+      _ -> {:error, :incompatible_recipients}
+    end
+  end
+
   # An scrypt stanza must be the only stanza in the header.
-  defp unwrap(stanzas, secrets) do
+  defp unwrap(stanzas, keys) do
     if length(stanzas) > 1 and Enum.any?(stanzas, &(&1.type == "scrypt")) do
       {:error, :header_failure}
     else
-      Enum.reduce_while(secrets, {:error, :no_match}, fn secret, no_match ->
-        case unwrap_any(stanzas, secret) do
+      Enum.reduce_while(keys, {:error, :no_match}, fn {type, key}, no_match ->
+        case type.unwrap(stanzas, key) do
           :no_match -> {:cont, no_match}
           result -> {:halt, result}
         end
@@ -146,87 +170,28 @@ defmodule AgeEx do
     end
   end
 
-  # Stanzas of other types are skipped. A malformed X25519 stanza stops the decrypt.
-  defp unwrap_any(stanzas, secret) do
-    public = public_key(secret)
+  defp public_key({type, key}), do: {type, type.public_key(key)}
 
-    Enum.reduce_while(stanzas, :no_match, fn
-      %{type: "X25519"} = stanza, :no_match ->
-        case unwrap_x25519(stanza, secret, public) do
-          :no_match -> {:cont, :no_match}
-          result -> {:halt, result}
-        end
+  for {type, identity_hrp, recipient_hrp, size} <- @types do
+    defp parse_identity_key(unquote(identity_hrp), <<_::binary-32>> = key),
+      do: {:ok, {unquote(type), key}}
 
-      _other, :no_match ->
-        {:cont, :no_match}
-    end)
+    defp parse_recipient_key(unquote(recipient_hrp), <<_::binary-size(unquote(size))>> = key),
+      do: {:ok, {unquote(type), key}}
+
+    defp encode_identity({unquote(type), key}),
+      do: unquote(String.downcase(identity_hrp)) |> Bech32.encode(key) |> String.upcase()
+
+    defp encode_recipient({unquote(type), key}), do: Bech32.encode(unquote(recipient_hrp), key)
   end
 
-  defp unwrap_x25519(
-         %{args: [share], body: <<wrapped::binary-size(16), tag::binary-size(16)>>},
-         secret,
-         public
-       ) do
-    with {:ok, <<_::binary-size(32)>> = share} <- Header.decode_b64(share),
-         {:ok, shared} <- x25519(secret, share) do
-      key = hkdf(shared, share <> public, @x25519_label)
-
-      case :crypto.crypto_one_time_aead(
-             :chacha20_poly1305,
-             key,
-             <<0::96>>,
-             wrapped,
-             <<>>,
-             tag,
-             false
-           ) do
-        :error -> :no_match
-        file_key -> {:ok, file_key}
-      end
-    else
-      _ -> {:error, :header_failure}
-    end
-  end
-
-  defp unwrap_x25519(_stanza, _secret, _public), do: {:error, :header_failure}
-
-  defp wrap(file_key, public) do
-    {share, ephemeral} = :crypto.generate_key(:ecdh, :x25519)
-
-    case x25519(ephemeral, public) do
-      {:ok, shared} ->
-        key = hkdf(shared, share <> public, @x25519_label)
-
-        {wrapped, tag} =
-          :crypto.crypto_one_time_aead(:chacha20_poly1305, key, <<0::96>>, file_key, <<>>, true)
-
-        {:ok, %{type: "X25519", args: [Header.encode_b64(share)], body: wrapped <> tag}}
-
-      :error ->
-        {:error, :invalid_recipient}
-    end
-  end
-
-  # A low-order point gives an all-zero shared secret. age rejects it, and
-  # OpenSSL can raise for it before we see the result.
-  defp x25519(secret, public) do
-    case :crypto.compute_key(:ecdh, public, secret, :x25519) do
-      <<0::256>> -> :error
-      shared -> {:ok, shared}
-    end
-  rescue
-    _ in [ArgumentError, ErlangError] -> :error
-  end
-
-  defp public_key(secret) do
-    {public, _secret} = :crypto.generate_key(:ecdh, :x25519, secret)
-    public
-  end
+  defp parse_identity_key(_hrp, _key), do: {:error, :invalid_identity}
+  defp parse_recipient_key(_hrp, _key), do: {:error, :invalid_recipient}
 
   defp parse_identity(string) when is_binary(string) do
     case Bech32.decode(string) do
-      {:ok, "AGE-SECRET-KEY-", <<_::binary-size(32)>> = secret} -> {:ok, secret}
-      _ -> {:error, :invalid_identity}
+      {:ok, hrp, key} -> parse_identity_key(hrp, key)
+      :error -> {:error, :invalid_identity}
     end
   end
 
@@ -234,15 +199,12 @@ defmodule AgeEx do
 
   defp parse_recipient(string) when is_binary(string) do
     case Bech32.decode(string) do
-      {:ok, "age", <<_::binary-size(32)>> = public} -> {:ok, public}
-      _ -> {:error, :invalid_recipient}
+      {:ok, hrp, key} -> parse_recipient_key(hrp, key)
+      :error -> {:error, :invalid_recipient}
     end
   end
 
   defp parse_recipient(_other), do: {:error, :invalid_recipient}
-
-  defp encode_identity(secret), do: "age-secret-key-" |> Bech32.encode(secret) |> String.upcase()
-  defp encode_recipient(public), do: Bech32.encode("age", public)
 
   defp traverse(list, fun) do
     list

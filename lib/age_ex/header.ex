@@ -53,7 +53,7 @@ defmodule AgeEx.Header do
   end
 
   defp mac(file_key, unsigned) do
-    :crypto.mac(:hmac, :sha256, AgeEx.hkdf(file_key, "", "header"), unsigned)
+    :crypto.mac(:hmac, :sha256, AgeEx.Crypto.hkdf(file_key, "", "header"), unsigned)
   end
 
   defp encode_stanza(%{type: type, args: args, body: body}) do

@@ -5,8 +5,8 @@ defmodule AgeEx.CCTVTest do
   Source: https://github.com/C2SP/CCTV/tree/main/age/testdata at commit
   b88c4b206254ac543df240097e0f1fcc6a664821 (0BSD, CC0 or Unlicense).
 
-  Vectors for passphrase or post-quantum keys only are skipped, because AgeEx
-  does not support them. A vector with no key at all runs with a random
+  Vectors for passphrases only are skipped, because AgeEx does not support
+  them. A vector with no key at all runs with a random
   identity. AgeEx never releases a partial payload, so the payload hash is
   checked only on success.
   """
@@ -39,14 +39,14 @@ defmodule AgeEx.CCTVTest do
   defp values(fields, key), do: for({^key, value} <- fields, do: value)
 
   defp identities(fields) do
-    {x25519, others} =
+    {supported, others} =
       fields
       |> values("identity")
-      |> Enum.split_with(&String.starts_with?(&1, "AGE-SECRET-KEY-1"))
+      |> Enum.split_with(&String.starts_with?(&1, ["AGE-SECRET-KEY-1", "AGE-SECRET-KEY-PQ-1"]))
 
     cond do
-      x25519 != [] ->
-        {:run, x25519}
+      supported != [] ->
+        {:run, supported}
 
       others == [] and values(fields, "passphrase") == [] ->
         {:run, [AgeEx.generate_identity().identity]}
@@ -91,6 +91,6 @@ defmodule AgeEx.CCTVTest do
         match?({:run, _}, identities(fields))
       end)
 
-    assert used == 104
+    assert used == 122
   end
 end

@@ -45,6 +45,14 @@ defmodule AgeEx.SopsTest do
                {:ok, fixture("config.exs")}
     end
 
+    test "a post-quantum key decrypts the config file" do
+      assert AgeEx.Sops.decrypt(fixture("config.exs.pq.sops"), identity("pq.txt")) ==
+               {:ok, fixture("config.exs")}
+
+      assert AgeEx.Sops.decrypt(fixture("config.exs.pq.sops"), identity("key1.txt")) ==
+               {:error, :no_match}
+    end
+
     test "an empty file" do
       assert AgeEx.Sops.decrypt(fixture("empty.sops"), identity("key1.txt")) == {:ok, ""}
     end
@@ -251,6 +259,19 @@ defmodule AgeEx.SopsTest do
     test "merges the decrypted config" do
       config = ConfigProvider.load([demo: [other: 1, port: 4000]], state("key1.txt"))
       assert config[:demo] |> Enum.sort() == [other: 1, port: 4001, secret: "s3cret"]
+    end
+
+    test "reads a post-quantum key file" do
+      state =
+        ConfigProvider.init(
+          path: Path.join(@dir, "config.exs.pq.sops"),
+          identity_file: Path.join(@dir, "pq.txt")
+        )
+
+      assert ConfigProvider.load([], state)[:demo] |> Enum.sort() == [
+               port: 4001,
+               secret: "s3cret"
+             ]
     end
 
     test "stops with an error that does not show the secret" do

@@ -55,6 +55,47 @@ defmodule AgeExTest do
     assert AgeEx.decrypt("data", []) == {:error, :invalid_identity}
   end
 
+  describe "post-quantum keys" do
+    setup do
+      AgeEx.generate_identity(post_quantum: true)
+    end
+
+    test "have the age key format", %{identity: identity, recipient: recipient} do
+      assert "AGE-SECRET-KEY-PQ-1" <> _ = identity
+      assert "age1pq1" <> _ = recipient
+      assert AgeEx.recipient(identity) == {:ok, recipient}
+    end
+
+    for size <- [0, 65_537] do
+      test "round trip, #{size} bytes", %{identity: identity, recipient: recipient} do
+        plaintext = :crypto.strong_rand_bytes(unquote(size))
+        {:ok, file} = AgeEx.encrypt(plaintext, recipient, armor: true)
+        assert AgeEx.decrypt(file, identity) == {:ok, plaintext}
+      end
+    end
+
+    test "a wrong identity of either type gives no match", %{recipient: recipient} do
+      {:ok, file} = AgeEx.encrypt("data", recipient)
+      others = [AgeEx.generate_identity(post_quantum: true), AgeEx.generate_identity()]
+      assert AgeEx.decrypt(file, Enum.map(others, & &1.identity)) == {:error, :no_match}
+    end
+
+    test "cannot be mixed with X25519 recipients", %{recipient: recipient} do
+      assert AgeEx.encrypt("data", [recipient, AgeEx.generate_identity().recipient]) ==
+               {:error, :incompatible_recipients}
+    end
+
+    test "a recipient with a changed checksum or size is refused", %{recipient: recipient} do
+      last = if String.ends_with?(recipient, "q"), do: "p", else: "q"
+      changed = binary_part(recipient, 0, byte_size(recipient) - 1) <> last
+      assert AgeEx.encrypt("data", changed) == {:error, :invalid_recipient}
+
+      {:ok, "age1pq", key} = AgeEx.Bech32.decode(recipient)
+      short = AgeEx.Bech32.encode("age1pq", binary_part(key, 0, 1215))
+      assert AgeEx.encrypt("data", short) == {:error, :invalid_recipient}
+    end
+  end
+
   test "parse_identities/1 skips comments and empty lines", %{identity: identity} do
     text = "# created: today\n# public key: age1...\n#{identity}\n\n"
     assert AgeEx.parse_identities(text) == {:ok, [identity]}
@@ -62,51 +103,65 @@ defmodule AgeExTest do
     assert AgeEx.parse_identities("#{identity}\nnot a key\n") == {:error, :invalid_identity}
   end
 
-  describe "interop with the age CLI" do
-    @describetag :age_cli
-    @describetag :tmp_dir
+  # Post-quantum keys need age 1.3 or later (see test_helper.exs).
+  for {type, keygen_args, tag} <- [
+        {"X25519", [], :age_cli},
+        {"post-quantum", ["-pq"], :age_cli_pq}
+      ] do
+    describe "interop with the age CLI, #{type} keys" do
+      @describetag tag
+      @describetag :tmp_dir
 
-    setup %{tmp_dir: dir} do
-      key_file = Path.join(dir, "key.txt")
-      {_, 0} = System.cmd("age-keygen", ["-o", key_file], stderr_to_stdout: true)
-      {:ok, [identity]} = AgeEx.parse_identities(File.read!(key_file))
-      {recipient, 0} = System.cmd("age-keygen", ["-y", key_file])
-      %{dir: dir, key_file: key_file, identity: identity, cli_recipient: String.trim(recipient)}
-    end
-
-    test "recipient/1 matches age-keygen -y", %{identity: identity, cli_recipient: cli_recipient} do
-      assert AgeEx.recipient(identity) == {:ok, cli_recipient}
-    end
-
-    for size <- @sizes, armor <- [false, true] do
-      test "age decrypts AgeEx output, #{size} bytes, armor: #{armor}", ctx do
-        plaintext = :crypto.strong_rand_bytes(unquote(size))
-        {:ok, file} = AgeEx.encrypt(plaintext, ctx.cli_recipient, armor: unquote(armor))
-        in_path = Path.join(ctx.dir, "in.age")
-        out_path = Path.join(ctx.dir, "out")
-        File.write!(in_path, file)
+      setup %{tmp_dir: dir} do
+        key_file = Path.join(dir, "key.txt")
 
         {_, 0} =
-          System.cmd("age", ["-d", "-i", ctx.key_file, "-o", out_path, in_path],
+          System.cmd("age-keygen", unquote(keygen_args) ++ ["-o", key_file],
             stderr_to_stdout: true
           )
 
-        assert File.read!(out_path) == plaintext
+        {:ok, [identity]} = AgeEx.parse_identities(File.read!(key_file))
+        {recipient, 0} = System.cmd("age-keygen", ["-y", key_file])
+        %{dir: dir, key_file: key_file, identity: identity, cli_recipient: String.trim(recipient)}
       end
 
-      test "AgeEx decrypts age output, #{size} bytes, armor: #{armor}", ctx do
-        plaintext = :crypto.strong_rand_bytes(unquote(size))
-        plain_path = Path.join(ctx.dir, "plain")
-        out_path = Path.join(ctx.dir, "out.age")
-        File.write!(plain_path, plaintext)
-        args = if unquote(armor), do: ["-a"], else: []
+      test "recipient/1 matches age-keygen -y", %{
+        identity: identity,
+        cli_recipient: cli_recipient
+      } do
+        assert AgeEx.recipient(identity) == {:ok, cli_recipient}
+      end
 
-        {_, 0} =
-          System.cmd("age", args ++ ["-r", ctx.cli_recipient, "-o", out_path, plain_path],
-            stderr_to_stdout: true
-          )
+      for size <- @sizes, armor <- [false, true] do
+        test "age decrypts AgeEx output, #{size} bytes, armor: #{armor}", ctx do
+          plaintext = :crypto.strong_rand_bytes(unquote(size))
+          {:ok, file} = AgeEx.encrypt(plaintext, ctx.cli_recipient, armor: unquote(armor))
+          in_path = Path.join(ctx.dir, "in.age")
+          out_path = Path.join(ctx.dir, "out")
+          File.write!(in_path, file)
 
-        assert AgeEx.decrypt(File.read!(out_path), ctx.identity) == {:ok, plaintext}
+          {_, 0} =
+            System.cmd("age", ["-d", "-i", ctx.key_file, "-o", out_path, in_path],
+              stderr_to_stdout: true
+            )
+
+          assert File.read!(out_path) == plaintext
+        end
+
+        test "AgeEx decrypts age output, #{size} bytes, armor: #{armor}", ctx do
+          plaintext = :crypto.strong_rand_bytes(unquote(size))
+          plain_path = Path.join(ctx.dir, "plain")
+          out_path = Path.join(ctx.dir, "out.age")
+          File.write!(plain_path, plaintext)
+          args = if unquote(armor), do: ["-a"], else: []
+
+          {_, 0} =
+            System.cmd("age", args ++ ["-r", ctx.cli_recipient, "-o", out_path, plain_path],
+              stderr_to_stdout: true
+            )
+
+          assert AgeEx.decrypt(File.read!(out_path), ctx.identity) == {:ok, plaintext}
+        end
       end
     end
   end

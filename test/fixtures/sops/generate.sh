@@ -8,6 +8,9 @@ set -eu
 [ -f other.txt ] || age-keygen -o other.txt 2>/dev/null
 R1=$(age-keygen -y key1.txt)
 R2=$(age-keygen -y key2.txt)
+# A post-quantum key. It needs age 1.3 or later.
+[ -f pq.txt ] || age-keygen -pq -o pq.txt 2>/dev/null
+RPQ=$(age-keygen -y pq.txt)
 
 printf 'import Config\n\nconfig :demo, secret: "s3cret", port: 4001\n' > config.exs
 : > empty.txt
@@ -17,6 +20,7 @@ enc() { sops --config /dev/null encrypt --input-type binary --output-type json -
 enc config.exs config.exs.sops
 enc empty.txt empty.sops
 enc large.bin large.sops
+sops --config /dev/null encrypt --input-type binary --output-type json --age "$RPQ" config.exs > config.exs.pq.sops
 sha256sum large.bin | cut -d' ' -f1 > large.sha256
 rm large.bin
 
@@ -49,6 +53,8 @@ sops --config /dev/null encrypt --age "$R1" tree.json > tree.sops.json
 printf 'creation_rules:\n  - encrypted_regex: "^(db|password)$"\n    mac_only_encrypted: true\n' > regex.sops.yaml
 sops --config regex.sops.yaml encrypt --age "$R1" --filename-override tree.json tree.json > regex.sops.json
 rm regex.sops.yaml
+
+SOPS_AGE_KEY_FILE=pq.txt sops decrypt --input-type json --output-type binary config.exs.pq.sops | sha256sum
 
 for f in tree.sops.json regex.sops.json; do
   SOPS_AGE_KEY_FILE=key1.txt sops decrypt "$f" > /dev/null && echo "$f ok"
