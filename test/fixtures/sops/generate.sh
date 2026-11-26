@@ -1,5 +1,6 @@
 #!/bin/sh
 # Makes the SOPS test files with the sops CLI. Run it from this directory.
+# It makes all files again, so commit only the files you need to change.
 # The keys are test keys only. They protect no real data.
 set -eu
 [ -f key1.txt ] || age-keygen -o key1.txt 2>/dev/null
@@ -27,4 +28,28 @@ rm tree.yaml
 # Check each file against sops itself.
 for f in config.exs.sops empty.sops large.sops; do
   SOPS_AGE_KEY_FILE=key1.txt sops decrypt --input-type json --output-type binary "$f" | sha256sum
+done
+
+# SOPS JSON tree files. The keys are not in sorted order on purpose: the MAC
+# depends on the order of the values.
+cat > tree.json <<'JSON'
+{
+  "name": "demo",
+  "db": {"password": "s3cret", "port": 5432, "ratio": 0.25, "ssl": true, "empty": "", "none": null},
+  "list": ["a", 2, ["b"], {"k": "v"}, false],
+  "big": 1e21,
+  "unicode": "žluťoučký kůň",
+  "public_unencrypted": {"port": 4000, "small": 1e-7, "on": false, "list": [1.5, "x"]}
+}
+JSON
+sops --config /dev/null encrypt --age "$R1" tree.json > tree.sops.json
+
+# Only the values under "db" and "password" keys are encrypted, and the MAC
+# covers only the encrypted values.
+printf 'creation_rules:\n  - encrypted_regex: "^(db|password)$"\n    mac_only_encrypted: true\n' > regex.sops.yaml
+sops --config regex.sops.yaml encrypt --age "$R1" --filename-override tree.json tree.json > regex.sops.json
+rm regex.sops.yaml
+
+for f in tree.sops.json regex.sops.json; do
+  SOPS_AGE_KEY_FILE=key1.txt sops decrypt "$f" > /dev/null && echo "$f ok"
 done

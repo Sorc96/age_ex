@@ -139,6 +139,104 @@ defmodule AgeEx.SopsTest do
     end
   end
 
+  describe "JSON files" do
+    @tree %{
+      "name" => "demo",
+      "db" => %{
+        "password" => "s3cret",
+        "port" => 5432,
+        "ratio" => 0.25,
+        "ssl" => true,
+        "empty" => "",
+        "none" => nil
+      },
+      "list" => ["a", 2, ["b"], %{"k" => "v"}, false],
+      "big" => 1_000_000_000_000_000_000_000,
+      "unicode" => "žluťoučký kůň",
+      "public_unencrypted" => %{
+        "port" => 4000,
+        "small" => 1.0e-7,
+        "on" => false,
+        "list" => [1.5, "x"]
+      }
+    }
+
+    defp decrypt_json(file), do: AgeEx.Sops.decrypt_json(file, identity("key1.txt"))
+
+    defp encrypted_value(file, key) do
+      [value] = Regex.run(~r/"#{key}": ("ENC\[[^"]+")/, file, capture: :all_but_first)
+      value
+    end
+
+    test "decrypts all value types" do
+      assert decrypt_json(fixture("tree.sops.json")) == {:ok, @tree}
+    end
+
+    test "encrypted_regex and mac_only_encrypted" do
+      file = fixture("regex.sops.json")
+      assert file =~ ~s("name": "demo")
+      assert decrypt_json(file) == {:ok, @tree}
+    end
+
+    test "a binary-format file is a JSON file with one value" do
+      assert decrypt_json(fixture("config.exs.sops")) == {:ok, %{"data" => fixture("config.exs")}}
+
+      assert AgeEx.Sops.decrypt(fixture("tree.sops.json"), identity("key1.txt")) ==
+               {:error, :invalid_file}
+    end
+
+    test "a value moved to another key does not decrypt" do
+      file = fixture("tree.sops.json")
+      name = encrypted_value(file, "name")
+      unicode = encrypted_value(file, "unicode")
+
+      file =
+        file
+        |> String.replace(name, "SWAP")
+        |> String.replace(unicode, name)
+        |> String.replace("SWAP", unicode)
+
+      assert decrypt_json(file) == {:error, :decrypt_failure}
+    end
+
+    test "a changed unencrypted value fails the MAC check" do
+      file = String.replace(fixture("tree.sops.json"), "4000", "4001")
+      assert decrypt_json(file) == {:error, :mac_mismatch}
+    end
+
+    test "with mac_only_encrypted, the MAC does not cover unencrypted values" do
+      file = String.replace(fixture("regex.sops.json"), "4000", "4001")
+      assert {:ok, %{"public_unencrypted" => %{"port" => 4001}}} = decrypt_json(file)
+    end
+
+    test "a changed key order fails the MAC check" do
+      file = fixture("tree.sops.json") |> JSON.decode!() |> JSON.encode!()
+      assert decrypt_json(file) == {:error, :mac_mismatch}
+    end
+
+    test "an encrypted value in clear text is refused" do
+      file = fixture("tree.sops.json")
+      file = String.replace(file, encrypted_value(file, "name"), ~s("demo"))
+      assert decrypt_json(file) == {:error, :invalid_file}
+    end
+
+    test "a duplicate key is refused" do
+      file =
+        String.replace(fixture("tree.sops.json"), "{", ~s({"public_unencrypted": {},),
+          global: false
+        )
+
+      assert decrypt_json(file) == {:error, :invalid_file}
+    end
+
+    test "more than one encryption rule is refused" do
+      file =
+        update_json(fixture("tree.sops.json"), &put_in(&1, ["sops", "encrypted_suffix"], "_enc"))
+
+      assert decrypt_json(file) == {:error, :invalid_file}
+    end
+  end
+
   describe "ConfigProvider" do
     alias AgeEx.Sops.ConfigProvider
 

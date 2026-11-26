@@ -35,15 +35,29 @@ Errors are `{:error, reason}`. The decrypt reasons are `:armor_failure`,
 `:header_failure`, `:no_match`, `:hmac_failure` and `:payload_failure`.
 `decrypt/2` returns no plaintext unless the whole file authenticates.
 
-## SOPS binary-format files
+## SOPS files
 
-`AgeEx.Sops.decrypt/2` decrypts a file that `sops encrypt --input-type binary`
-makes, with age keys. It checks the SOPS MAC. It does not support SOPS tree
-files (YAML, JSON with many values) or key groups. Use the `sops` CLI to make
-and edit the files.
+`AgeEx.Sops` decrypts SOPS files with age keys. It checks the SOPS MAC.
 
-`AgeEx.Sops.ConfigProvider` loads such a file as Elixir config at release boot.
-The plaintext stays in memory:
+- `AgeEx.Sops.decrypt_json/2` decrypts a JSON file to the terms that
+  `JSON.decode/1` gives. SOPS keeps JSON numbers as floats, so a number with
+  no fraction part comes back as an integer.
+- `AgeEx.Sops.decrypt/2` decrypts a file that
+  `sops encrypt --input-type binary` makes, and gives the original bytes.
+
+```elixir
+{:ok, identities} = AgeEx.parse_identities(File.read!("key.txt"))
+{:ok, %{"db" => %{"password" => password}}} =
+  AgeEx.Sops.decrypt_json(File.read!("secrets.sops.json"), identities)
+```
+
+The `unencrypted_suffix`, `encrypted_suffix`, `unencrypted_regex`,
+`encrypted_regex` and `mac_only_encrypted` settings work. Not supported: YAML,
+dotenv and INI files, and key groups. Use the `sops` CLI to make and edit the
+files.
+
+`AgeEx.Sops.ConfigProvider` loads a binary-format file as Elixir config at
+release boot. The plaintext stays in memory:
 
 ```elixir
 releases: [
