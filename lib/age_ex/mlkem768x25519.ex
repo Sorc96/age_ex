@@ -30,11 +30,8 @@ defmodule AgeEx.MLKEM768X25519 do
          {share, ephemeral} = :crypto.generate_key(:ecdh, :x25519),
          {:ok, ss_t} <- Crypto.x25519(ephemeral, public) do
       {key, nonce} = key_schedule(combine(ss_pq, ss_t, share, public))
-
-      {wrapped, tag} =
-        :crypto.crypto_one_time_aead(:chacha20_poly1305, key, nonce, file_key, <<>>, true)
-
-      {:ok, %{type: @type_name, args: [Header.encode_b64(ct_pq <> share)], body: wrapped <> tag}}
+      body = Crypto.seal(key, nonce, file_key)
+      {:ok, %{type: @type_name, args: [Header.encode_b64(ct_pq <> share)], body: body}}
     else
       {:error, :unsupported} = error -> error
       :error -> {:error, :invalid_recipient}
@@ -66,7 +63,7 @@ defmodule AgeEx.MLKEM768X25519 do
 
   # The body must be 32 bytes before it is decrypted, against partitioning
   # oracle attacks.
-  defp unwrap_one(%{args: [enc], body: <<wrapped::binary-16, tag::binary-16>>}, keys) do
+  defp unwrap_one(%{args: [enc], body: <<_::binary-32>> = body}, keys) do
     {_ek, dk, secret, public} = keys
 
     with {:ok, <<ct_pq::binary-1088, share::binary-32>>} <- Header.decode_b64(enc),
@@ -74,9 +71,9 @@ defmodule AgeEx.MLKEM768X25519 do
       ss_pq = :crypto.decapsulate_key(:mlkem768, dk, ct_pq)
       {key, nonce} = key_schedule(combine(ss_pq, ss_t, share, public))
 
-      case :crypto.crypto_one_time_aead(:chacha20_poly1305, key, nonce, wrapped, <<>>, tag, false) do
+      case Crypto.open(key, nonce, body) do
+        {:ok, file_key} -> {:ok, file_key}
         :error -> :no_match
-        file_key -> {:ok, file_key}
       end
     else
       _ -> {:error, :header_failure}

@@ -15,6 +15,37 @@ defmodule AgeEx.Crypto do
     binary_part(:crypto.mac(:hmac, :sha256, prk, [info, 1]), 0, length)
   end
 
+  @doc "ChaCha20-Poly1305 with no additional data. The result ends with the 16-byte tag."
+  @spec seal(binary(), binary(), binary()) :: binary()
+  def seal(key, nonce, plaintext) do
+    {ciphertext, tag} =
+      :crypto.crypto_one_time_aead(:chacha20_poly1305, key, nonce, plaintext, <<>>, true)
+
+    ciphertext <> tag
+  end
+
+  @doc "Opens the result of `seal/3`."
+  @spec open(binary(), binary(), binary()) :: {:ok, binary()} | :error
+  def open(key, nonce, sealed) when byte_size(sealed) >= 16 do
+    size = byte_size(sealed) - 16
+    <<ciphertext::binary-size(^size), tag::binary>> = sealed
+
+    case :crypto.crypto_one_time_aead(
+           :chacha20_poly1305,
+           key,
+           nonce,
+           ciphertext,
+           <<>>,
+           tag,
+           false
+         ) do
+      :error -> :error
+      plaintext -> {:ok, plaintext}
+    end
+  end
+
+  def open(_key, _nonce, _sealed), do: :error
+
   @doc "The X25519 public key of a 32-byte secret."
   @spec x25519_public(binary()) :: binary()
   def x25519_public(secret) do

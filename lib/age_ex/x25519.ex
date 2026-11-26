@@ -17,11 +17,8 @@ defmodule AgeEx.X25519 do
     case Crypto.x25519(ephemeral, public) do
       {:ok, shared} ->
         key = Crypto.hkdf(shared, share <> public, @label)
-
-        {wrapped, tag} =
-          :crypto.crypto_one_time_aead(:chacha20_poly1305, key, <<0::96>>, file_key, <<>>, true)
-
-        {:ok, %{type: "X25519", args: [Header.encode_b64(share)], body: wrapped <> tag}}
+        body = Crypto.seal(key, <<0::96>>, file_key)
+        {:ok, %{type: "X25519", args: [Header.encode_b64(share)], body: body}}
 
       :error ->
         {:error, :invalid_recipient}
@@ -46,26 +43,14 @@ defmodule AgeEx.X25519 do
     end)
   end
 
-  defp unwrap_one(
-         %{args: [share], body: <<wrapped::binary-size(16), tag::binary-size(16)>>},
-         secret,
-         public
-       ) do
+  defp unwrap_one(%{args: [share], body: <<_::binary-32>> = body}, secret, public) do
     with {:ok, <<_::binary-size(32)>> = share} <- Header.decode_b64(share),
          {:ok, shared} <- Crypto.x25519(secret, share) do
       key = Crypto.hkdf(shared, share <> public, @label)
 
-      case :crypto.crypto_one_time_aead(
-             :chacha20_poly1305,
-             key,
-             <<0::96>>,
-             wrapped,
-             <<>>,
-             tag,
-             false
-           ) do
+      case Crypto.open(key, <<0::96>>, body) do
+        {:ok, file_key} -> {:ok, file_key}
         :error -> :no_match
-        file_key -> {:ok, file_key}
       end
     else
       _ -> {:error, :header_failure}

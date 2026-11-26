@@ -44,13 +44,6 @@ defmodule AgeEx do
           | :hmac_failure
           | :payload_failure
 
-  # {type module, identity HRP, recipient HRP, recipient key size}. Both
-  # identity keys are 32 bytes.
-  @types [
-    {X25519, "AGE-SECRET-KEY-", "age", 32},
-    {MLKEM768X25519, "AGE-SECRET-KEY-PQ-", "age1pq", 1216}
-  ]
-
   @doc """
   Generates a new key pair.
 
@@ -179,21 +172,28 @@ defmodule AgeEx do
 
   defp public_key({type, key}), do: {type, type.public_key(key)}
 
-  for {type, identity_hrp, recipient_hrp, size} <- @types do
-    defp parse_identity_key(unquote(identity_hrp), <<_::binary-32>> = key),
-      do: {:ok, {unquote(type), key}}
+  defp parse_identity_key("AGE-SECRET-KEY-", <<_::binary-32>> = key), do: {:ok, {X25519, key}}
 
-    defp parse_recipient_key(unquote(recipient_hrp), <<_::binary-size(unquote(size))>> = key),
-      do: {:ok, {unquote(type), key}}
-
-    defp encode_identity({unquote(type), key}),
-      do: unquote(String.downcase(identity_hrp)) |> Bech32.encode(key) |> String.upcase()
-
-    defp encode_recipient({unquote(type), key}), do: Bech32.encode(unquote(recipient_hrp), key)
-  end
+  defp parse_identity_key("AGE-SECRET-KEY-PQ-", <<_::binary-32>> = key),
+    do: {:ok, {MLKEM768X25519, key}}
 
   defp parse_identity_key(_hrp, _key), do: {:error, :invalid_identity}
+
+  defp parse_recipient_key("age", <<_::binary-32>> = key), do: {:ok, {X25519, key}}
+
+  defp parse_recipient_key("age1pq", <<_::binary-1216>> = key),
+    do: {:ok, {MLKEM768X25519, key}}
+
   defp parse_recipient_key(_hrp, _key), do: {:error, :invalid_recipient}
+
+  defp encode_identity({X25519, key}),
+    do: "age-secret-key-" |> Bech32.encode(key) |> String.upcase()
+
+  defp encode_identity({MLKEM768X25519, key}),
+    do: "age-secret-key-pq-" |> Bech32.encode(key) |> String.upcase()
+
+  defp encode_recipient({X25519, key}), do: Bech32.encode("age", key)
+  defp encode_recipient({MLKEM768X25519, key}), do: Bech32.encode("age1pq", key)
 
   defp parse_identity(string) when is_binary(string) do
     case Bech32.decode(string) do

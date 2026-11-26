@@ -4,6 +4,8 @@ defmodule AgeEx.Payload do
   # chunks. The chunk nonce is an 11-byte counter and a last-chunk flag. The
   # last chunk can be empty only when it is the only chunk.
 
+  alias AgeEx.Crypto
+
   @chunk_size 64 * 1024
   @tag_size 16
   @sealed_chunk_size @chunk_size + @tag_size
@@ -11,7 +13,7 @@ defmodule AgeEx.Payload do
   @spec encrypt(binary(), binary()) :: binary()
   def encrypt(file_key, plaintext) do
     nonce = :crypto.strong_rand_bytes(16)
-    key = AgeEx.Crypto.hkdf(file_key, nonce, "payload")
+    key = Crypto.hkdf(file_key, nonce, "payload")
     IO.iodata_to_binary([nonce | seal_chunks(key, plaintext, 0)])
   end
 
@@ -19,7 +21,7 @@ defmodule AgeEx.Payload do
   @spec decrypt(binary(), binary()) ::
           {:ok, binary()} | {:error, :header_failure | :payload_failure}
   def decrypt(file_key, <<nonce::binary-size(16), chunks::binary>>) do
-    key = AgeEx.Crypto.hkdf(file_key, nonce, "payload")
+    key = Crypto.hkdf(file_key, nonce, "payload")
     open_chunks(key, chunks, 0, [])
   end
 
@@ -30,12 +32,7 @@ defmodule AgeEx.Payload do
 
   defp seal_chunks(key, last, i), do: [seal(key, last, i, true)]
 
-  defp seal(key, chunk, i, last?) do
-    {ciphertext, tag} =
-      :crypto.crypto_one_time_aead(:chacha20_poly1305, key, nonce(i, last?), chunk, <<>>, true)
-
-    [ciphertext, tag]
-  end
+  defp seal(key, chunk, i, last?), do: Crypto.seal(key, nonce(i, last?), chunk)
 
   defp open_chunks(key, <<chunk::binary-size(@sealed_chunk_size), rest::binary>>, i, acc)
        when rest != <<>> do
@@ -51,25 +48,12 @@ defmodule AgeEx.Payload do
     end
   end
 
-  defp open(key, chunk, i, last?) when byte_size(chunk) >= @tag_size do
-    size = byte_size(chunk) - @tag_size
-    <<ciphertext::binary-size(^size), tag::binary>> = chunk
-
-    case :crypto.crypto_one_time_aead(
-           :chacha20_poly1305,
-           key,
-           nonce(i, last?),
-           ciphertext,
-           <<>>,
-           tag,
-           false
-         ) do
+  defp open(key, chunk, i, last?) do
+    case Crypto.open(key, nonce(i, last?), chunk) do
+      {:ok, plain} -> {:ok, plain}
       :error -> {:error, :payload_failure}
-      plain -> {:ok, plain}
     end
   end
-
-  defp open(_key, _chunk, _i, _last?), do: {:error, :payload_failure}
 
   defp nonce(i, last?), do: <<i::88, if(last?, do: 1, else: 0)::8>>
 end
