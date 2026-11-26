@@ -4,9 +4,9 @@ defmodule AgeEx.Payload do
   # chunks. The chunk nonce is an 11-byte counter and a last-chunk flag. The
   # last chunk can be empty only when it is the only chunk.
 
-  @chunk 64 * 1024
-  @tag 16
-  @sealed_chunk @chunk + @tag
+  @chunk_size 64 * 1024
+  @tag_size 16
+  @sealed_chunk_size @chunk_size + @tag_size
 
   @spec encrypt(binary(), binary()) :: binary()
   def encrypt(file_key, plaintext) do
@@ -25,7 +25,7 @@ defmodule AgeEx.Payload do
 
   def decrypt(_file_key, _payload), do: {:error, :header_failure}
 
-  defp seal_chunks(key, <<chunk::binary-size(@chunk), rest::binary>>, i) when rest != <<>>,
+  defp seal_chunks(key, <<chunk::binary-size(@chunk_size), rest::binary>>, i) when rest != <<>>,
     do: [seal(key, chunk, i, false) | seal_chunks(key, rest, i + 1)]
 
   defp seal_chunks(key, last, i), do: [seal(key, last, i, true)]
@@ -37,7 +37,7 @@ defmodule AgeEx.Payload do
     [ciphertext, tag]
   end
 
-  defp open_chunks(key, <<chunk::binary-size(@sealed_chunk), rest::binary>>, i, acc)
+  defp open_chunks(key, <<chunk::binary-size(@sealed_chunk_size), rest::binary>>, i, acc)
        when rest != <<>> do
     with {:ok, plain} <- open(key, chunk, i, false),
          do: open_chunks(key, rest, i + 1, [acc, plain])
@@ -51,8 +51,8 @@ defmodule AgeEx.Payload do
     end
   end
 
-  defp open(key, chunk, i, last?) when byte_size(chunk) >= @tag do
-    size = byte_size(chunk) - @tag
+  defp open(key, chunk, i, last?) when byte_size(chunk) >= @tag_size do
+    size = byte_size(chunk) - @tag_size
     <<ciphertext::binary-size(^size), tag::binary>> = chunk
 
     case :crypto.crypto_one_time_aead(

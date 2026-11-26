@@ -24,7 +24,7 @@ defmodule AgeEx.Sops do
 
   @type error ::
           :invalid_identity
-          | :invalid_file
+          | :invalid_document
           | :unsupported
           | :no_match
           | :decrypt_failure
@@ -33,14 +33,14 @@ defmodule AgeEx.Sops do
   @doc "Decrypts the contents of a SOPS binary-format file."
   @spec decrypt(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, binary()} | {:error, error()}
-  def decrypt(file, identities) when is_binary(file) do
-    with {:ok, [{"data", data}] = tree, metadata} when is_binary(data) <- parse(file),
+  def decrypt(document, identities) when is_binary(document) do
+    with {:ok, [{"data", data}] = tree, metadata} when is_binary(data) <- parse(document),
          {:ok, %{"data" => plaintext}} when is_binary(plaintext) <-
            decrypt_tree(tree, metadata, identities) do
       {:ok, plaintext}
     else
       {:error, _reason} = error -> error
-      _ -> {:error, :invalid_file}
+      _ -> {:error, :invalid_document}
     end
   end
 
@@ -53,13 +53,13 @@ defmodule AgeEx.Sops do
   """
   @spec decrypt_json(binary(), AgeEx.identity() | [AgeEx.identity()]) ::
           {:ok, map()} | {:error, error()}
-  def decrypt_json(file, identities) when is_binary(file) do
-    with {:ok, tree, metadata} <- parse(file) do
+  def decrypt_json(document, identities) when is_binary(document) do
+    with {:ok, tree, metadata} <- parse(document) do
       decrypt_tree(tree, metadata, identities)
     end
   end
 
-  defp parse(file) do
+  defp parse(document) do
     # Keeps the key order of objects, and numbers as their JSON text, because
     # the MAC depends on both.
     decoders = [
@@ -68,20 +68,20 @@ defmodule AgeEx.Sops do
       float: &{:number, &1}
     ]
 
-    with {{:object, pairs}, _acc, rest} <- JSON.decode(file, nil, decoders),
+    with {{:object, pairs}, _acc, rest} <- JSON.decode(document, nil, decoders),
          true <- rest =~ ~r/\A[ \t\n\r]*\z/,
          {[{"sops", sops}], tree} <- Enum.split_with(pairs, &match?({"sops", _}, &1)),
-         {:ok, metadata} <- metadata(plain(sops)) do
+         {:ok, metadata} <- metadata(to_map(sops)) do
       {:ok, tree, metadata}
     else
       {:error, :unsupported} = error -> error
-      _ -> {:error, :invalid_file}
+      _ -> {:error, :invalid_document}
     end
   end
 
-  defp plain({:object, pairs}), do: Map.new(pairs, fn {key, value} -> {key, plain(value)} end)
-  defp plain(list) when is_list(list), do: Enum.map(list, &plain/1)
-  defp plain(value), do: value
+  defp to_map({:object, pairs}), do: Map.new(pairs, fn {key, value} -> {key, to_map(value)} end)
+  defp to_map(list) when is_list(list), do: Enum.map(list, &to_map/1)
+  defp to_map(value), do: value
 
   defp metadata(%{"mac" => mac, "lastmodified" => lastmodified} = sops)
        when is_binary(mac) and is_binary(lastmodified) do
@@ -93,7 +93,7 @@ defmodule AgeEx.Sops do
          %{
            mac: mac,
            lastmodified: lastmodified,
-           age: for(%{"enc" => enc} when is_binary(enc) <- List.wrap(sops["age"]), do: enc),
+           data_keys: for(%{"enc" => enc} when is_binary(enc) <- List.wrap(sops["age"]), do: enc),
            rule: rule,
            mac_only_encrypted: sops["mac_only_encrypted"] == true
          }}
@@ -101,7 +101,7 @@ defmodule AgeEx.Sops do
     end
   end
 
-  defp metadata(_sops), do: {:error, :invalid_file}
+  defp metadata(_sops), do: {:error, :invalid_document}
 
   @rules ~w(unencrypted_suffix encrypted_suffix unencrypted_regex encrypted_regex
             unencrypted_comment_regex encrypted_comment_regex)
@@ -132,14 +132,14 @@ defmodule AgeEx.Sops do
         {:ok, :none_encrypted}
 
       _ ->
-        {:error, :invalid_file}
+        {:error, :invalid_document}
     end
   end
 
   defp compile_rule(name, regex) do
     case Regex.compile(regex, "u") do
       {:ok, regex} -> {:ok, {name, regex}}
-      {:error, _} -> {:error, :invalid_file}
+      {:error, _} -> {:error, :invalid_document}
     end
   end
 
@@ -174,7 +174,7 @@ defmodule AgeEx.Sops do
                            )
 
   defp decrypt_tree(tree, metadata, identities) do
-    with {:ok, key} <- data_key(metadata.age, identities) do
+    with {:ok, key} <- data_key(metadata.data_keys, identities) do
       hash = :crypto.hash_init(:sha512)
 
       hash =
@@ -201,7 +201,7 @@ defmodule AgeEx.Sops do
       end)
 
     map = Map.new(pairs)
-    if map_size(map) != length(pairs), do: fail(:invalid_file)
+    if map_size(map) != length(pairs), do: fail(:invalid_document)
     {map, hash}
   end
 
@@ -216,7 +216,7 @@ defmodule AgeEx.Sops do
       {value, mac_bytes} = decrypt_leaf(leaf, path, state.key)
       {value, :crypto.hash_update(hash, mac_bytes)}
     else
-      {value, mac_bytes} = plain_leaf(leaf)
+      {value, mac_bytes} = clear_leaf(leaf)
 
       if state.mac_only_encrypted,
         do: {value, hash},
@@ -237,16 +237,16 @@ defmodule AgeEx.Sops do
     end
   end
 
-  defp decrypt_leaf(_leaf, _path, _key), do: fail(:invalid_file)
+  defp decrypt_leaf(_leaf, _path, _key), do: fail(:invalid_document)
 
-  defp plain_leaf(leaf) when is_binary(leaf), do: {leaf, leaf}
-  defp plain_leaf(true), do: {true, "True"}
-  defp plain_leaf(false), do: {false, "False"}
+  defp clear_leaf(leaf) when is_binary(leaf), do: {leaf, leaf}
+  defp clear_leaf(true), do: {true, "True"}
+  defp clear_leaf(false), do: {false, "False"}
 
-  defp plain_leaf({:number, text}) do
+  defp clear_leaf({:number, text}) do
     case Float.parse(text) do
       {float, ""} -> number(float)
-      _ -> fail(:invalid_file)
+      _ -> fail(:invalid_document)
     end
   end
 
@@ -255,14 +255,14 @@ defmodule AgeEx.Sops do
   defp typed(plaintext, "int") do
     case Integer.parse(plaintext) do
       {int, ""} -> {:ok, {int, Integer.to_string(int)}}
-      _ -> {:error, :invalid_file}
+      _ -> {:error, :invalid_document}
     end
   end
 
   defp typed(plaintext, "float") do
     case Float.parse(plaintext) do
       {float, ""} -> {:ok, number(float)}
-      _ -> {:error, :invalid_file}
+      _ -> {:error, :invalid_document}
     end
   end
 
@@ -273,7 +273,7 @@ defmodule AgeEx.Sops do
   defp typed(plaintext, "bool") when plaintext in ~w(0 f F FALSE false False),
     do: {:ok, {false, "False"}}
 
-  defp typed(_plaintext, _type), do: {:error, :invalid_file}
+  defp typed(_plaintext, _type), do: {:error, :invalid_document}
 
   defp number(float) do
     value = if trunc(float) == float, do: trunc(float), else: float
@@ -347,11 +347,11 @@ defmodule AgeEx.Sops do
          {:ok, <<_::binary-size(16)>> = tag} <- Base.decode64(tag) do
       {:ok, {{ciphertext, iv, tag}, type}}
     else
-      _ -> {:error, :invalid_file}
+      _ -> {:error, :invalid_document}
     end
   end
 
-  defp parse_value(_value), do: {:error, :invalid_file}
+  defp parse_value(_value), do: {:error, :invalid_document}
 
   defp open(:empty, _key, _aad), do: {:ok, ""}
 

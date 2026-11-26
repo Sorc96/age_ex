@@ -21,10 +21,12 @@ defmodule AgeEx.Header do
   end
 
   @spec parse(binary()) :: {:ok, t(), binary()} | {:error, :header_failure}
-  def parse(file) do
-    with {:ok, @version_line, rest} <- line(file),
+  def parse(ciphertext) do
+    with {:ok, @version_line, rest} <- line(ciphertext),
          {:ok, stanzas, mac, payload} <- stanzas(rest, []) do
-      unsigned = binary_part(file, 0, byte_size(file) - byte_size(payload) - @mac_suffix_size)
+      unsigned =
+        binary_part(ciphertext, 0, byte_size(ciphertext) - byte_size(payload) - @mac_suffix_size)
+
       {:ok, %{stanzas: stanzas, unsigned: unsigned, mac: mac}, payload}
     else
       _ -> {:error, :header_failure}

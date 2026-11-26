@@ -23,8 +23,8 @@ Make sure to enable the application's deploy key in this repository.
 ```elixir
 %{identity: identity, recipient: recipient} = AgeEx.generate_identity()
 
-{:ok, file} = AgeEx.encrypt("secret", [recipient, "age1..."], armor: true)
-{:ok, "secret"} = AgeEx.decrypt(file, identity)
+{:ok, ciphertext} = AgeEx.encrypt("secret", [recipient, "age1..."], armor: true)
+{:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
 
 # A key file from age-keygen, with its comment lines
 {:ok, identities} = AgeEx.parse_identities(File.read!("key.txt"))

@@ -12,8 +12,8 @@ defmodule AgeEx.Armor do
   def armored?(data), do: match?("-----" <> _, skip_whitespace(data))
 
   @spec encode(binary()) :: binary()
-  def encode(file) do
-    IO.iodata_to_binary([@begin_line, "\n", lines(Base.encode64(file)), @end_line, "\n"])
+  def encode(ciphertext) do
+    IO.iodata_to_binary([@begin_line, "\n", lines(Base.encode64(ciphertext)), @end_line, "\n"])
   end
 
   @spec decode(binary()) :: {:ok, binary()} | {:error, :armor_failure}
@@ -25,9 +25,9 @@ defmodule AgeEx.Armor do
          "" <- after_end |> Enum.join("\n") |> skip_whitespace(),
          true <- valid_lines?(body),
          encoded = Enum.join(body),
-         {:ok, file} <- Base.decode64(encoded),
-         ^encoded <- Base.encode64(file) do
-      {:ok, file}
+         {:ok, ciphertext} <- Base.decode64(encoded),
+         ^encoded <- Base.encode64(ciphertext) do
+      {:ok, ciphertext}
     else
       _ -> {:error, :armor_failure}
     end

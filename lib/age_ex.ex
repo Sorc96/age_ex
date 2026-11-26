@@ -11,8 +11,8 @@ defmodule AgeEx do
   ## Example
 
       %{identity: identity, recipient: recipient} = AgeEx.generate_identity()
-      {:ok, file} = AgeEx.encrypt("secret", recipient)
-      {:ok, "secret"} = AgeEx.decrypt(file, identity)
+      {:ok, ciphertext} = AgeEx.encrypt("secret", recipient)
+      {:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
   """
 
   alias AgeEx.{Armor, Bech32, Header, Payload}
@@ -89,11 +89,11 @@ defmodule AgeEx do
 
     with {:ok, [_ | _] = keys} <- traverse(List.wrap(recipients), &parse_recipient/1),
          {:ok, stanzas} <- traverse(keys, &wrap(file_key, &1)) do
-      file =
+      ciphertext =
         Header.encode(stanzas, file_key) <>
           Payload.encrypt(file_key, IO.iodata_to_binary(plaintext))
 
-      {:ok, if(Keyword.get(opts, :armor, false), do: Armor.encode(file), else: file)}
+      {:ok, if(Keyword.get(opts, :armor, false), do: Armor.encode(ciphertext), else: ciphertext)}
     else
       {:ok, []} -> {:error, :no_recipients}
       error -> error
@@ -107,10 +107,10 @@ defmodule AgeEx do
   file decrypts and authenticates.
   """
   @spec decrypt(binary(), identity() | [identity()]) :: {:ok, binary()} | {:error, error()}
-  def decrypt(file, identities) when is_binary(file) do
+  def decrypt(ciphertext, identities) when is_binary(ciphertext) do
     with {:ok, [_ | _] = secrets} <- traverse(List.wrap(identities), &parse_identity/1),
-         {:ok, file} <- dearmor(file),
-         {:ok, header, payload} <- Header.parse(file),
+         {:ok, ciphertext} <- dearmor(ciphertext),
+         {:ok, header, payload} <- Header.parse(ciphertext),
          {:ok, file_key} <- unwrap(header.stanzas, secrets),
          :ok <- Header.verify_mac(header, file_key) do
       Payload.decrypt(file_key, payload)
@@ -128,8 +128,8 @@ defmodule AgeEx do
     :crypto.mac(:hmac, :sha256, prk, [info, 1])
   end
 
-  defp dearmor(file) do
-    if Armor.armored?(file), do: Armor.decode(file), else: {:ok, file}
+  defp dearmor(ciphertext) do
+    if Armor.armored?(ciphertext), do: Armor.decode(ciphertext), else: {:ok, ciphertext}
   end
 
   # An scrypt stanza must be the only stanza in the header.

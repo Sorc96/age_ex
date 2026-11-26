@@ -43,8 +43,8 @@ defmodule AgeEx.Sops.ConfigProvider do
     identity_file = Config.Provider.resolve_config_path!(identity_file)
 
     with {:ok, identities} <- read_identities(identity_file),
-         {:ok, file} <- read(path),
-         {:ok, contents} <- AgeEx.Sops.decrypt(file, identities) do
+         {:ok, document} <- read(path),
+         {:ok, contents} <- AgeEx.Sops.decrypt(document, identities) do
       Config.Reader.merge(config, Config.Reader.eval!(path, contents, reader_opts))
     else
       {:error, reason} ->
@@ -61,7 +61,7 @@ defmodule AgeEx.Sops.ConfigProvider do
 
   defp read(path) do
     case File.read(path) do
-      {:ok, file} -> {:ok, file}
+      {:ok, document} -> {:ok, document}
       {:error, reason} -> {:error, {:file, reason}}
     end
   end

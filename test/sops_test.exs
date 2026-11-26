@@ -80,9 +80,9 @@ defmodule AgeEx.SopsTest do
 
     test "a SOPS tree file and other files that are not the binary format" do
       key = identity("key1.txt")
-      assert AgeEx.Sops.decrypt(fixture("tree.sops.yaml"), key) == {:error, :invalid_file}
-      assert AgeEx.Sops.decrypt("not json", key) == {:error, :invalid_file}
-      assert AgeEx.Sops.decrypt(~s({"data": "x", "sops": {}}), key) == {:error, :invalid_file}
+      assert AgeEx.Sops.decrypt(fixture("tree.sops.yaml"), key) == {:error, :invalid_document}
+      assert AgeEx.Sops.decrypt("not json", key) == {:error, :invalid_document}
+      assert AgeEx.Sops.decrypt(~s({"data": "x", "sops": {}}), key) == {:error, :invalid_document}
     end
 
     test "key groups (Shamir)" do
@@ -182,7 +182,7 @@ defmodule AgeEx.SopsTest do
       assert decrypt_json(fixture("config.exs.sops")) == {:ok, %{"data" => fixture("config.exs")}}
 
       assert AgeEx.Sops.decrypt(fixture("tree.sops.json"), identity("key1.txt")) ==
-               {:error, :invalid_file}
+               {:error, :invalid_document}
     end
 
     test "a value moved to another key does not decrypt" do
@@ -217,7 +217,7 @@ defmodule AgeEx.SopsTest do
     test "an encrypted value in clear text is refused" do
       file = fixture("tree.sops.json")
       file = String.replace(file, encrypted_value(file, "name"), ~s("demo"))
-      assert decrypt_json(file) == {:error, :invalid_file}
+      assert decrypt_json(file) == {:error, :invalid_document}
     end
 
     test "a duplicate key is refused" do
@@ -226,14 +226,14 @@ defmodule AgeEx.SopsTest do
           global: false
         )
 
-      assert decrypt_json(file) == {:error, :invalid_file}
+      assert decrypt_json(file) == {:error, :invalid_document}
     end
 
     test "more than one encryption rule is refused" do
       file =
         update_json(fixture("tree.sops.json"), &put_in(&1, ["sops", "encrypted_suffix"], "_enc"))
 
-      assert decrypt_json(file) == {:error, :invalid_file}
+      assert decrypt_json(file) == {:error, :invalid_document}
     end
   end
 
