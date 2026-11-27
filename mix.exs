@@ -2,6 +2,7 @@ defmodule AgeEx.MixProject do
   use Mix.Project
 
   @version "0.1.0"
+  @source_url "https://github.com/Sorc96/age_ex"
 
   def project do
     [
@@ -13,6 +14,7 @@ defmodule AgeEx.MixProject do
       deps: deps(),
       description: description(),
       package: package(),
+      source_url: @source_url,
       docs: docs()
     ]
   end
@@ -31,7 +33,7 @@ defmodule AgeEx.MixProject do
   end
 
   defp package do
-    [licenses: ["MIT"]]
+    [licenses: ["MIT"], links: %{"GitHub" => @source_url}]
   end
 
   defp docs do
