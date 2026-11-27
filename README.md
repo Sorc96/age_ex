@@ -18,18 +18,16 @@ Two key types work:
 cannot decrypt these files. Only the YubiKey can, with the `age` CLI and the
 plugin.
 
-Not supported: passphrases (scrypt), SSH keys, other plugins. All data stays
+Not supported: passphrases (scrypt), SSH keys, plugins. All data stays
 in memory.
 
 ## Installation
 
 ```elixir
 def deps do
-  [{:age_ex, git: "git@gitlab.vmin.cz:vm/age_ex.git", tag: "v0.1.0"}]
+  [{:age_ex, "~> 0.1.0"}]
 end
 ```
-
-Make sure to enable the application's deploy key in this repository.
 
 ## Usage
 
@@ -37,7 +35,7 @@ Make sure to enable the application's deploy key in this repository.
 %{identity: identity, recipient: recipient} = AgeEx.generate_identity()
 # or AgeEx.generate_identity(post_quantum: true)
 
-{:ok, ciphertext} = AgeEx.encrypt("secret", [recipient, "age1..."], armor: true)
+{:ok, ciphertext} = AgeEx.encrypt("secret", recipient, armor: true)
 {:ok, "secret"} = AgeEx.decrypt(ciphertext, identity)
 
 # A key file from age-keygen, with its comment lines
@@ -45,16 +43,9 @@ Make sure to enable the application's deploy key in this repository.
 {:ok, plaintext} = AgeEx.decrypt(File.read!("data.age"), identities)
 ```
 
-Errors are `{:error, reason}`. The decrypt reasons are `:armor_failure`,
-`:header_failure`, `:no_match`, `:hmac_failure` and `:payload_failure`.
-`decrypt/2` returns no plaintext unless the whole file authenticates.
-`encrypt/3` returns `:incompatible_recipients` for a mix of post-quantum and
-other recipients, as the `age` CLI does. The file would otherwise have no
-protection against quantum computers.
-
 ## SOPS files
 
-`AgeEx.Sops` decrypts SOPS files with age keys. It checks the SOPS MAC.
+`AgeEx.Sops` decrypts SOPS files with age keys. Encryption is not supported.
 
 - `AgeEx.Sops.decrypt_json/2` decrypts a JSON file to the terms that
   `JSON.decode/1` gives. SOPS keeps JSON numbers as floats, so a number with
@@ -71,18 +62,19 @@ protection against quantum computers.
   function refuses a duplicate section or key.
 - `AgeEx.Sops.decrypt/2` decrypts a file that
   `sops encrypt --input-type binary` makes, and gives the original bytes.
+- YAML is not supported
 
 ```elixir
-{:ok, identities} = AgeEx.parse_identities(File.read!("key.txt"))
+{:ok, identities} =
+  File.read!("key.txt")
+  |> AgeEx.parse_identities()
+
 {:ok, %{"db" => %{"password" => password}}} =
-  AgeEx.Sops.decrypt_json(File.read!("secrets.sops.json"), identities)
+  File.read!("secrets.sops.json")
+  |> AgeEx.Sops.decrypt_json(identities)
 ```
 
-The `unencrypted_suffix`, `encrypted_suffix`, `unencrypted_regex`,
-`encrypted_regex`, `unencrypted_comment_regex`, `encrypted_comment_regex` and
-`mac_only_encrypted` settings work. In an INI file, SOPS applies the comment
-above a key to the next key, and this library does the same. This library does
-not support YAML files or key groups. Use the `sops` CLI to make and edit the files.
+## Config provider
 
 `AgeEx.Sops.ConfigProvider` loads a binary-format file as Elixir config at
 release boot. The plaintext stays in memory:
@@ -93,7 +85,7 @@ releases: [
     config_providers: [
       {AgeEx.Sops.ConfigProvider,
        path: {:system, "RELEASE_ROOT", "/deploy/my.server/extra_config.exs"},
-       identity_file: "/etc/my_app/age.key"}
+       identity_file: {:system, "HOME", "/.config/sops/age/keys.txt"}}
     ]
   ]
 ]
