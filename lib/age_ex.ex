@@ -74,8 +74,11 @@ defmodule AgeEx do
   @doc """
   Reads the identities from the text of a key file, as `age-keygen` writes it.
 
-  Empty lines and lines that start with `#` are skipped. Every other line must
-  be an identity: X25519 (`age-keygen`) or post-quantum (`age-keygen -pq`).
+  Empty lines and lines that start with `#` are skipped. Plugin identities
+  (`AGE-PLUGIN-...`, for example from `age-plugin-yubikey`) are also skipped,
+  because they need the plugin. Every other line must be an identity: X25519
+  (`age-keygen`) or post-quantum (`age-keygen -pq`). The file must have at
+  least one such identity.
   """
   @spec parse_identities(String.t()) :: {:ok, [identity()]} | {:error, :invalid_identity}
   def parse_identities(text) when is_binary(text) do
@@ -83,7 +86,7 @@ defmodule AgeEx do
       text
       |> String.split("\n")
       |> Enum.map(&String.trim/1)
-      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#") or plugin_identity?(&1)))
 
     with {:ok, [_ | _]} <- traverse(lines, &parse_identity/1) do
       {:ok, lines}
@@ -211,6 +214,13 @@ defmodule AgeEx do
   end
 
   defp parse_identity(_other), do: {:error, :invalid_identity}
+
+  defp plugin_identity?(string) do
+    case Bech32.decode(string) do
+      {:ok, "AGE-PLUGIN-" <> _name, _data} -> true
+      _ -> false
+    end
+  end
 
   defp parse_recipient(string) when is_binary(string) do
     case Bech32.decode(string) do

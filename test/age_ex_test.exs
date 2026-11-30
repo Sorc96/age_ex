@@ -115,6 +115,13 @@ defmodule AgeExTest do
     assert AgeEx.parse_identities("#{identity}\nnot a key\n") == {:error, :invalid_identity}
   end
 
+  test "parse_identities/1 skips plugin identities", %{identity: identity} do
+    plugin = "age-plugin-yubikey" |> AgeEx.Bech32.encode("slot data") |> String.upcase()
+    text = "# Recipient: age1yubikey1...\n#{plugin}\n#{identity}\n"
+    assert AgeEx.parse_identities(text) == {:ok, [identity]}
+    assert AgeEx.parse_identities("#{plugin}\n") == {:error, :invalid_identity}
+  end
+
   # A YubiKey keeps its P-256 key inside. These tests use a software key and
   # decrypt with piv_decrypt/3, which follows age-plugin-yubikey.
   describe "YubiKey recipients" do
